@@ -1,0 +1,42 @@
+# Koyeb Service Specification for Rust AutoRename-RS
+# Single-instance Web Service hosting Axum HTTP (/health, /dl, /verify, /api/resolve)
+# alongside grammers-client MTProto primary + worker pool + optional 4GB companion session.
+name: autorename-rs
+type: web
+docker:
+  dockerfile: autorename-rs/Dockerfile
+ports:
+  - port: 8000
+    protocol: http
+routes:
+  - path: /
+    port: 8000
+health_checks:
+  - port: 8000
+    path: /health
+    protocol: http
+    grace_period: 20
+    interval: 30
+    restart_limit: 3
+    timeout: 10
+scaling:
+  min: 1
+  max: 1
+env:
+  - key: PORT
+    value: "8000"
+  - key: WEBHOOK
+    value: "true"
+  - key: RUST_LOG
+    value: "info"
+  - key: DOWNLOAD_ENGINE
+    value: "parallel"
+  - key: ANTI_BYPASS_ENABLED
+    value: "true"
+  - key: TURNSTILE_ENABLED
+    value: "false"
+  # Required secrets (configure via Koyeb Secrets / Environment):
+  # API_ID, API_HASH, BOT_TOKEN, DB_URL, OWNER_ID, ANTI_BYPASS_SECRET
+  # Optional secrets/config:
+  # ADMIN_IDS, WORKER_TOKENS, USER_SESSION_STRING, LOG_CHANNEL, ERROR_LOG_CHANNEL,
+  # DUMP_CHANNEL, TMDB_API_KEY, FANART_API_KEY, GROQ_API_KEY

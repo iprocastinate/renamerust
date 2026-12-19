@@ -1,0 +1,69 @@
+# AutoRename-RS: Native Rust MTProto Bot (Incremental Verified Build)
+# Note: External media/PDF/archive crates (image, pdfium-render, zip, sevenz-rust2)
+# will be added incrementally in Stages 8-10 as those subsystems are migrated.
+
+[package]
+name = "autorename-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Full Rust MTProto migration of AutoRename Telegram Bot"
+
+[dependencies]
+# --- Async Runtime & Concurrency ---
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+dashmap = "6"
+
+# --- Telegram Native MTProto (2GB/4GB, GetFile, SaveBigFilePart, Worker Tokens, User Session) ---
+grammers-client = { version = "0.12", features = ["html"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-mtsender = "0.12"
+grammers-tl-types = "0.12"
+
+# --- Database (MongoDB preserving all 15 existing collections & schemas) ---
+mongodb = "3"
+bson = { version = "2", features = ["chrono-0_4"] }
+
+# --- Web Server & Streaming HTTP Client (Axum + Reqwest) ---
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+
+# --- Serialization, Parsing, Configuration & Hardware Telemetry ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dotenvy = "0.15"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+sysinfo = "0.33"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+
+# --- Cryptography & Anti-Bypass Gateway ---
+aes-gcm = "0.10"
+sha2 = "0.10"
+rand = "0.9"
+
+# --- Error Handling & Observability ---
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# --- Media, Images & Archive Processing (Zero Python runtime) ---
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+zip = "2"
+sevenz-rust2 = "0.7"
+
+[dev-dependencies]
+bytes = "1"
+http-body-util = "0.1"
+futures = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
