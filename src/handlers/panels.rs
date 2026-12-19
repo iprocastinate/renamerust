@@ -200,7 +200,9 @@ pub async fn respond_with_optional_photo(
 ) {
     let mut with_photo = html_message(html.clone()).photo_url(photo_url);
     if let Some(ref kb) = markup {
-        with_photo = with_photo.reply_markup(kb.clone());
+        with_photo = with_photo.reply_markup(ReplyMarkup {
+            raw: kb.raw.clone(),
+        });
     }
     if msg.respond(with_photo).await.is_ok() {
         return;

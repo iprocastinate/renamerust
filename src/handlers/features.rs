@@ -239,6 +239,80 @@ pub async fn dispatch_feature_command(
                 .respond(panels::html_message(text).reply_markup(kb))
                 .await;
         }
+        CommandRoute::MediaInfo => {
+            let Ok(Some(replied)) = msg.get_reply().await else {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote><b>Usage:</b> Reply to a video, audio, or document with <code>/mediainfo</code>.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            };
+            let Some(Media::Document(doc)) = replied.media() else {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote>⚠️ Reply to a document, video, or audio file.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            };
+            let name = doc.name().unwrap_or("unknown");
+            let size = doc.size().unwrap_or(0) as u64;
+            let mime = doc.mime_type().unwrap_or("application/octet-stream");
+            let tg_dur = doc.duration().map(|d| format!("{:.1}s", d)).unwrap_or_else(|| "N/A".to_string());
+
+            let mut probe_details = String::new();
+            if size > 0 && size <= 25 * 1024 * 1024 {
+                let tmp_path = std::env::temp_dir().join(format!("mi_{}_{}", Uuid::new_v4().simple(), name));
+                if ctx.primary.download_media(&Media::Document(doc.clone()), &tmp_path).await.is_ok() {
+                    if let Ok(m) = ctx.media_runner.probe(&tmp_path).await {
+                        let res = match (m.width, m.height) {
+                            (Some(w), Some(h)) => format!("{w}x{h}"),
+                            _ => "N/A".to_string(),
+                        };
+                        let audio_langs = if m.audio_languages.is_empty() {
+                            "N/A".to_string()
+                        } else {
+                            m.audio_languages.join(", ")
+                        };
+                        let sub_langs = if m.subtitle_languages.is_empty() {
+                            "N/A".to_string()
+                        } else {
+                            m.subtitle_languages.join(", ")
+                        };
+                        probe_details = format!(
+                            "\n• <b>Format:</b> <code>{}</code>\n\
+                             • <b>Video Codec:</b> <code>{}</code> (<code>{res}</code>)\n\
+                             • <b>Duration:</b> <code>{:.1}s</code>\n\
+                             • <b>Audio Tracks:</b> <code>{}</code>\n\
+                             • <b>Subtitles:</b> <code>{}</code>",
+                            panels::html_escape(m.format_name.as_deref().unwrap_or("N/A")),
+                            panels::html_escape(m.video_codec.as_deref().unwrap_or("N/A")),
+                            m.duration_seconds,
+                            panels::html_escape(&audio_langs),
+                            panels::html_escape(&sub_langs),
+                        );
+                    }
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                }
+            }
+
+            let size_mb = size as f64 / (1024.0 * 1024.0);
+            let body = format!(
+                "<blockquote><b>📊 ᴍᴇᴅɪᴀ ɪɴꜰᴏ</b></blockquote>\n\
+                 <blockquote>\
+                 • <b>File:</b> <code>{}</code>\n\
+                 • <b>Size:</b> <code>{size_mb:.2} MB</code> (<code>{size} B</code>)\n\
+                 • <b>MIME:</b> <code>{}</code>\n\
+                 • <b>TG Duration:</b> <code>{tg_dur}</code>{probe_details}\
+                 </blockquote>",
+                panels::html_escape(name),
+                panels::html_escape(mime),
+            );
+            let _ = msg
+                .respond(panels::html_message(body).reply_markup(panels::close_msg_buttons()))
+                .await;
+        }
         CommandRoute::PdfPanel => {
             let (text, kb) = pdf_panel(user_doc);
             panels::respond_with_optional_photo(msg, text, &ctx.cfg.pdf_pic, Some(kb)).await;

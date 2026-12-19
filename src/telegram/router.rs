@@ -72,6 +72,7 @@ pub enum CommandRoute {
     DelCaption,
     IntroSub,
     Metadata,
+    MediaInfo,
     PdfPanel,
     SetPdfRemove,
     BannerPlace,
@@ -144,6 +145,7 @@ impl CommandRoute {
             | "clear_caption" | "clear_cap" => Some(Self::DelCaption),
             "introsub" | "intro" => Some(Self::IntroSub),
             "metadata" => Some(Self::Metadata),
+            "mediainfo" | "mi" => Some(Self::MediaInfo),
             "pdf_panel" | "pdftools" | "pdftool" | "modepdf" | "pdfmode" | "pdf_mode" => {
                 Some(Self::PdfPanel)
             }
