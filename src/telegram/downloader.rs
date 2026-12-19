@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-pub const TG_DOWNLOAD_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB aligned MTProto chunk
+pub const TG_DOWNLOAD_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB aligned MTProto chunk (fits within grammers Message::MAX_BODY_SIZE)
 
 /// Sorted non-overlapping `[start, end)` byte intervals representing completed download coverage.
 #[derive(Debug, Clone, Default)]
