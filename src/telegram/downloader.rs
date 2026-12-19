@@ -379,7 +379,7 @@ where
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
     let mut join_set = tokio::task::JoinSet::new();
 
-    for (idx, (offset, len)) in chunks.into_iter().enumerate() {
+    for (idx, (offset, _len)) in chunks.into_iter().enumerate() {
         if cancel_flag
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))

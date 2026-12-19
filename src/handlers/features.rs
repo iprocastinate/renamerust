@@ -366,9 +366,11 @@ pub async fn handle_feature_callback(
         let allowed = ["title", "author", "audio", "subtitle", "comment"];
         if allowed.contains(&field) {
             let _ = query.answer().text("Send the value in chat (60s)").send().await;
+            let Some(chat_peer) = query.peer_ref().await.ok().flatten() else {
+                return Ok(true);
+            };
             let ctx_c = ctx.clone();
             let field_owned = field.to_string();
-            let chat_peer = query.peer_id();
             tokio::spawn(async move {
                 let _ = ctx_c
                     .primary
