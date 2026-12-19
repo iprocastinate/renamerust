@@ -26,21 +26,31 @@ pub async fn dispatch_feature_command(
             let body = if top.is_empty() {
                 "<blockquote><i>No rename activity recorded yet.</i></blockquote>".to_string()
             } else {
-                let lines: Vec<String> = top
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (uid, cnt))| {
-                        let medal = match i {
-                            0 => "🥇",
-                            1 => "🥈",
-                            2 => "🥉",
-                            _ => "🏅",
-                        };
-                        format!(
-                            "{medal} <a href=\"tg://user?id={uid}\">User {uid}</a> — <b>{cnt}</b> files"
-                        )
-                    })
-                    .collect();
+                let users_col = ctx.db.collection::<bson::Document>(crate::db::COL_USERS);
+                let mut lines = Vec::with_capacity(top.len());
+                for (i, (uid, cnt)) in top.iter().enumerate() {
+                    let medal = match i {
+                        0 => "🥇",
+                        1 => "🥈",
+                        2 => "🥉",
+                        _ => "🏅",
+                    };
+                    let mut display_name = format!("User {uid}");
+                    if let Ok(Some(udoc)) = users_col.find_one(bson::doc! { "_id": *uid }).await {
+                        if let Ok(fname) = udoc.get_str("first_name")
+                            && !fname.trim().is_empty()
+                        {
+                            display_name = panels::html_escape(fname.trim());
+                        } else if let Ok(uname) = udoc.get_str("username")
+                            && !uname.trim().is_empty()
+                        {
+                            display_name = format!("@{}", panels::html_escape(uname.trim()));
+                        }
+                    }
+                    lines.push(format!(
+                        "{medal} <a href=\"tg://user?id={uid}\">{display_name}</a> — <b>{cnt}</b> files"
+                    ));
+                }
                 format!(
                     "<blockquote><b>🏆 ᴛᴏᴘ ʀᴇɴᴀᴍᴇʀs ʟᴇᴀᴅᴇʀʙᴏᴀʀᴅ</b></blockquote>\n<blockquote>{}</blockquote>",
                     lines.join("\n")

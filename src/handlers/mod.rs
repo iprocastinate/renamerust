@@ -142,7 +142,7 @@ pub async fn run_update_loop(
         .await
         .map_err(|e| anyhow::anyhow!("stream_updates init failed: {e}"))?;
 
-    let dispatch_sem = Arc::new(Semaphore::new(ctx.cfg.profile.workers.clamp(4, 256)));
+    let dispatch_sem = Arc::new(Semaphore::new(ctx.cfg.profile.workers.clamp(64, 256)));
     let mut tasks = JoinSet::new();
 
     info!("MTProto update loop online");
@@ -912,23 +912,35 @@ async fn handle_media_intake(
         )
         .await?;
 
-    let _permit = Arc::clone(&ctx.transfer_sem).acquire_owned().await?;
-    if cancel_flag.load(Ordering::Relaxed) {
-        ctx.active_jobs.remove(&job_id);
-        let _ = status_msg
-            .edit(panels::html_message(
-                "<blockquote>✘ <b>Cancelled</b></blockquote>".to_string(),
-            ))
-            .await;
-        return Ok(());
-    }
-    let tmp_dir = PathBuf::from("downloads").join(format!("rs_{user_id}_{unique_id}"));
-    let dest_path = tmp_dir.join(&target_name);
-
     let dl_done = Arc::clone(&done_arc);
     let dl_total = Arc::clone(&total_arc);
     let ul_done = Arc::clone(&done_arc);
     let ul_total = Arc::clone(&total_arc);
+
+    // Run queued/heavy transfer in a detached task so update dispatch never blocks on transfer_sem.
+    let ctx_bg = ctx.clone();
+    let msg_bg = msg.clone();
+    tokio::spawn(async move {
+        let _permit = match Arc::clone(&ctx_bg.transfer_sem).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                ctx_bg.active_jobs.remove(&job_id);
+                return;
+            }
+        };
+        if cancel_flag.load(Ordering::Relaxed) {
+            ctx_bg.active_jobs.remove(&job_id);
+            let _ = status_msg
+                .edit(panels::html_message(
+                    "<blockquote>✘ <b>Cancelled</b></blockquote>".to_string(),
+                ))
+                .await;
+            return;
+        }
+        let tmp_dir = PathBuf::from("downloads").join(format!("rs_{user_id}_{unique_id}"));
+        let dest_path = tmp_dir.join(&target_name);
+        let ctx = ctx_bg;
+        let msg = msg_bg;
     let result = async {
         *phase_arc.lock().unwrap() = "📥 Downloading";
         *phase_started_arc.lock().unwrap() = Instant::now();
@@ -1294,6 +1306,7 @@ async fn handle_media_intake(
                 .await;
         }
     }
+    });
     Ok(())
 }
 

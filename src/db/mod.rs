@@ -592,11 +592,15 @@ impl Database {
         while cursor.advance().await? && out.len() < limit {
             if let Ok(d) = cursor.deserialize_current() {
                 let uid = d
-                    .get_i64("user_id")
-                    .or_else(|_| d.get_i64("_id"))
+                    .get("user_id")
+                    .or_else(|| d.get("_id"))
+                    .and_then(|b| b.as_i64().or_else(|| b.as_i32().map(i64::from)))
                     .unwrap_or(0);
-                let cnt = d.get_i64("rename_count").unwrap_or(0);
-                if uid != 0 {
+                let cnt = d
+                    .get("rename_count")
+                    .and_then(|b| b.as_i64().or_else(|| b.as_i32().map(i64::from)))
+                    .unwrap_or(0);
+                if uid != 0 && cnt > 0 {
                     out.push((uid, cnt));
                 }
             }
