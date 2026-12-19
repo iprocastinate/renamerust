@@ -1,6 +1,6 @@
 use anyhow::Result;
 use base64::Engine;
-use grammers_client::media::{Media, Uploaded};
+use grammers_client::media::{Downloadable, Media, Uploaded};
 use grammers_client::message::{Button, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Message};
 use std::path::PathBuf;
