@@ -444,7 +444,7 @@ where
     drop(prog_tx);
 
     let progress_task = tokio::spawn(async move {
-        let mut last_emit = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_secs(5);
         while let Some(done) = prog_rx.recv().await {
             if last_emit.elapsed() >= Duration::from_secs(1) || done >= expected_size {
                 on_progress(done, expected_size);

@@ -9,7 +9,7 @@ use grammers_client::Client;
 use grammers_client::media::{Attribute, Downloadable, Media};
 use grammers_client::message::{Button, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Message, Update};
-use grammers_session::types::PeerKind;
+use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -275,6 +275,7 @@ async fn handle_command(
         CommandRoute::Start => {
             let mention = format!("<a href=\"tg://user?id={user_id}\">User</a>");
             let im = panels::html_message(panels::start_text(&mention))
+                .photo_url(&ctx.cfg.start_pic)
                 .reply_markup(panels::start_buttons(&ctx.cfg));
             let _ = msg.respond(im).await;
         }
@@ -385,6 +386,7 @@ async fn handle_command(
                 let _ = msg
                     .respond(
                         panels::html_message(panels::user_info_text(u, is_admin, is_prem))
+                            .photo_url(&ctx.cfg.userinfo_pic)
                             .reply_markup(panels::close_msg_buttons()),
                     )
                     .await;
@@ -544,11 +546,13 @@ async fn handle_callback_query(ctx: BotContext, query: CallbackQuery) -> Result<
         CallbackRoute::Home => {
             let mention = format!("<a href=\"tg://user?id={user_id}\">User</a>");
             let im = panels::html_message(panels::start_text(&mention))
+                .photo_url(&ctx.cfg.start_pic)
                 .reply_markup(panels::start_buttons(&ctx.cfg));
             let _ = query.answer().edit(im).await;
         }
         CallbackRoute::About => {
             let im = panels::html_message(panels::about_text(&ctx.cfg))
+                .photo_url(&ctx.cfg.about_pic)
                 .reply_markup(panels::back_close_buttons());
             let _ = query.answer().edit(im).await;
         }
@@ -841,15 +845,20 @@ async fn handle_media_intake(
     let prog_handle = tokio::spawn(async move {
         let mut last_edit = Instant::now() - Duration::from_secs(10);
         let mut last_phase = "";
+        let mut last_done = 0_u64;
         let mut phase_start = Instant::now();
         while let Some((phase, done, total)) = prog_rx.recv().await {
-            if phase != last_phase {
+            let phase_changed = phase != last_phase;
+            if phase_changed {
                 last_phase = phase;
+                last_done = 0;
                 phase_start = Instant::now();
             }
-            if last_edit.elapsed() < Duration::from_secs(3) && done < total {
+            let first_nonzero = last_done == 0 && done > 0;
+            if !phase_changed && !first_nonzero && done < total && last_edit.elapsed() < Duration::from_secs(2) {
                 continue;
             }
+            last_done = done;
             last_edit = Instant::now();
             let pct = if total > 0 {
                 ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
@@ -922,7 +931,7 @@ async fn handle_media_intake(
         if cbz_enabled && matches!(ext.as_str(), "cbz" | "zip" | "cbr" | "rar" | "7z" | "cb7") {
             let extract_dir = tmp_dir.join("cbz_extract");
             if let Ok(mut files) = crate::media::pdf_cbz::extract_archive_safe(&final_path, &extract_dir).await {
-                let images: Vec<PathBuf> = files
+                let mut images: Vec<PathBuf> = files
                     .drain(..)
                     .filter(|p| {
                         p.extension()
@@ -930,6 +939,28 @@ async fn handle_media_intake(
                             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp"))
                     })
                     .collect();
+                if let Some(rem_spec) = user_doc
+                    .as_ref()
+                    .and_then(|u| u.metadata_profiles.get("pdf_remove"))
+                    .and_then(|b| b.as_str())
+                {
+                    let total_pages = images.len() as isize;
+                    let mut remove_idx = std::collections::HashSet::new();
+                    for tok in rem_spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+                        if let Ok(n) = tok.parse::<isize>() {
+                            let idx = if n < 0 { total_pages + n } else { n - 1 };
+                            if idx >= 0 && idx < total_pages {
+                                remove_idx.insert(idx as usize);
+                            }
+                        }
+                    }
+                    let mut idx = 0_usize;
+                    images.retain(|_| {
+                        let keep = !remove_idx.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                }
                 if !images.is_empty() {
                     let stem = PathBuf::from(&target_name)
                         .file_stem()
@@ -977,6 +1008,11 @@ async fn handle_media_intake(
                         ff_args.push(format!("{flag}={v}"));
                         has_tag = true;
                     }
+                }
+                if let Some(v) = profiles.get("video").and_then(|b| b.as_str()) {
+                    ff_args.push("-metadata:s:v".to_string());
+                    ff_args.push(format!("title={v}"));
+                    has_tag = true;
                 }
                 if let Some(v) = profiles.get("audio").and_then(|b| b.as_str()) {
                     ff_args.push("-metadata:s:a".to_string());
@@ -1089,7 +1125,19 @@ async fn handle_media_intake(
             }
         }
 
-        msg.respond(out_msg).await?;
+        let sent_msg = msg.respond(out_msg).await?;
+        if ctx.cfg.dump_channel != 0
+            && let Ok(Some(src_ref)) = msg.peer_ref().await
+            && let Some(dump_ref) = peer_ref_from_chat_id(ctx.cfg.dump_channel)
+        {
+            if let Err(e) = ctx
+                .primary
+                .forward_messages(dump_ref, &[sent_msg.id()], src_ref)
+                .await
+            {
+                warn!(error = %e, dump_channel = ctx.cfg.dump_channel, "Failed to forward renamed file to DUMP_CHANNEL");
+            }
+        }
         let col = ctx.db.collection::<bson::Document>(crate::db::COL_USERS);
         let _ = col
             .update_one(
@@ -1120,6 +1168,25 @@ async fn handle_media_intake(
         }
     }
     Ok(())
+}
+
+fn peer_ref_from_chat_id(chat_id: i64) -> Option<PeerRef> {
+    if chat_id == 0 {
+        return None;
+    }
+    let id = if let Some(bare) = (-chat_id).checked_sub(1_000_000_000_000)
+        && chat_id < -1_000_000_000_000
+    {
+        PeerId::channel(bare)
+    } else if chat_id < 0 {
+        PeerId::chat(-chat_id)
+    } else {
+        PeerId::user(chat_id)
+    };
+    Some(PeerRef {
+        id,
+        auth: PeerAuth::default(),
+    })
 }
 
 fn format_bytes(bytes: u64) -> String {

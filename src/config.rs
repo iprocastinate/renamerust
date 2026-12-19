@@ -28,7 +28,7 @@ pub struct AppConfig {
     pub owner_id: i64,
     pub admin_ids: Vec<i64>,
 
-    // Channels
+    // Channels & UI Media
     pub log_channel: i64,
     pub error_log_channel: i64,
     pub dump_channel: i64,
@@ -36,6 +36,15 @@ pub struct AppConfig {
     pub bot_channel_username: String,
     pub support_channel_name: String,
     pub support_channel_username: String,
+    pub start_pic: String,
+    pub force_pic: String,
+    pub about_pic: String,
+    pub pdf_pic: String,
+    pub leaderboard_pic: String,
+    pub userinfo_pic: String,
+    pub bot_name: String,
+    pub developer_name: String,
+    pub developer_username: String,
 
     // Web, Koyeb & Fast DDL
     pub webhook: bool,
@@ -244,12 +253,72 @@ impl AppConfig {
             support_channel_name: {
                 let v = env_trimmed("SUPPORT_CHANNEL_NAME");
                 if v.is_empty() {
-                    "Support".to_string()
+                    "ɢᴇᴛ ʜᴇʟᴘ".to_string()
                 } else {
                     v
                 }
             },
             support_channel_username: env_trimmed("SUPPORT_CHANNEL_USERNAME"),
+            start_pic: {
+                let v = env_trimmed("START_PIC");
+                if v.is_empty() {
+                    "https://iili.io/njC9jrg.jpg".to_string()
+                } else {
+                    v
+                }
+            },
+            force_pic: {
+                let v = env_trimmed("FORCE_PIC");
+                if v.is_empty() {
+                    "https://i.ibb.co/VcyqZ1cj/photo-2026-05-02-18-57-28-7635370602861166620.jpg".to_string()
+                } else {
+                    v
+                }
+            },
+            about_pic: {
+                let v = env_trimmed("ABOUT_PIC");
+                if v.is_empty() {
+                    "https://iili.io/njCGB6l.jpg".to_string()
+                } else {
+                    v
+                }
+            },
+            pdf_pic: {
+                let v = env_trimmed("PDF_PIC");
+                if v.is_empty() {
+                    "https://i.ibb.co/KpZM8S5W/photo-2026-10-31-15-33-30-7702855538492571672.jpg".to_string()
+                } else {
+                    v
+                }
+            },
+            leaderboard_pic: {
+                let v = env_trimmed("LEADERBOARD_PIC");
+                if v.is_empty() {
+                    "https://i.ibb.co/Kjqw3f77/photo-2026-10-31-15-34-43-7702855860615118872.jpg".to_string()
+                } else {
+                    v
+                }
+            },
+            userinfo_pic: {
+                let v = env_trimmed("USERINFO_PIC");
+                if v.is_empty() {
+                    "https://i.ibb.co/RpCBRWTn/photo-2026-10-31-15-35-21-7702856010938974236.jpg".to_string()
+                } else {
+                    v
+                }
+            },
+            bot_name: {
+                let v = env_trimmed("BOT_NAME");
+                if v.is_empty() { "AutoRename".to_string() } else { v }
+            },
+            developer_name: {
+                let v = env_trimmed("DEVELOPER_NAME");
+                if v.is_empty() { "レクシー".to_string() } else { v }
+            },
+            developer_username: {
+                let v = env_trimmed("DEVELOPER_USERNAME");
+                if v.is_empty() { "NyxRexy".to_string() } else { v }
+            },
             webhook: env_bool("WEBHOOK", true),
             webhook_host: {
                 let v = env_trimmed("WEBHOOK_HOST");

@@ -39,19 +39,71 @@ pub async fn dispatch_feature_command(
                 )
             };
             let _ = msg
-                .respond(panels::html_message(body).reply_markup(panels::close_msg_buttons()))
+                .respond(
+                    panels::html_message(body)
+                        .photo_url(&ctx.cfg.leaderboard_pic)
+                        .reply_markup(panels::close_msg_buttons()),
+                )
                 .await;
         }
-        CommandRoute::GetThumb | CommandRoute::Thumb => {
+        CommandRoute::GetThumb => {
+            let Ok(Some(replied)) = msg.get_reply().await else {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote><b>Usage:</b> Reply to a video or document with <code>/gthumb</code> to extract its embedded thumbnail.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            };
+            let Some(Media::Document(doc)) = replied.media() else {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote>⚠️ Reply to a document or video file to extract its thumbnail.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            };
+            let thumbs = doc.thumbs();
+            let Some(best_thumb) = thumbs.last() else {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote>⚠️ No embedded thumbnail found in this file.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            };
+            let tmp_path =
+                std::env::temp_dir().join(format!("gthumb_{}.jpg", Uuid::new_v4().simple()));
+            let res = async {
+                ctx.primary.download_media(best_thumb, &tmp_path).await?;
+                let uploaded = ctx.primary.upload_file(&tmp_path).await?;
+                msg.respond(
+                    panels::html_message(
+                        "<blockquote><b>🖼 Extracted Thumbnail</b></blockquote>".to_string(),
+                    )
+                    .photo(uploaded),
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            if let Err(err) = res {
+                let _ = msg
+                    .respond(panels::html_message(format!(
+                        "<blockquote>✗ Failed to extract thumbnail: <code>{}</code></blockquote>",
+                        panels::html_escape(&err.to_string())
+                    )))
+                    .await;
+            }
+        }
+        CommandRoute::Thumb => {
             let cmd_text = msg.text().to_ascii_lowercase();
-            let wants_view = matches!(route, CommandRoute::GetThumb)
-                || cmd_text.starts_with("/vthumb")
+            let wants_view = cmd_text.starts_with("/vthumb")
                 || cmd_text.starts_with("/viewthumb")
                 || cmd_text.starts_with("/view_thumb")
                 || cmd_text.starts_with("/showthumb")
-                || cmd_text.starts_with("/mythumb")
-                || cmd_text.starts_with("/gthumb")
-                || cmd_text.starts_with("/get_thumb");
+                || cmd_text.starts_with("/mythumb");
 
             if !wants_view {
                 if let Ok(Some(replied)) = msg.get_reply().await
@@ -190,7 +242,11 @@ pub async fn dispatch_feature_command(
         CommandRoute::PdfPanel => {
             let (text, kb) = pdf_panel(user_doc);
             let _ = msg
-                .respond(panels::html_message(text).reply_markup(kb))
+                .respond(
+                    panels::html_message(text)
+                        .photo_url(&ctx.cfg.pdf_pic)
+                        .reply_markup(kb),
+                )
                 .await;
         }
         CommandRoute::SetPdfRemove => {
@@ -260,20 +316,9 @@ pub async fn dispatch_feature_command(
                 .await;
         }
         CommandRoute::IntroSub => {
-            let cur = profile_bool(user_doc, "intro_sub", false);
-            let next = !cur;
-            ctx.db
-                .set_user_field(
-                    user_id,
-                    "metadata_profiles.intro_sub",
-                    bson::Bson::Boolean(next),
-                )
-                .await?;
+            let (text, kb) = introsub_panel(user_doc);
             let _ = msg
-                .respond(panels::html_message(format!(
-                    "<blockquote>✓ <b>Intro/Outro subtitle mode:</b> <code>{}</code></blockquote>",
-                    if next { "Enabled" } else { "Disabled" }
-                )))
+                .respond(panels::html_message(text).reply_markup(kb))
                 .await;
         }
         _ => return Ok(false),
@@ -363,7 +408,7 @@ pub async fn handle_feature_callback(
         return Ok(true);
     }
     if let Some(field) = data.strip_prefix("meta_set:") {
-        let allowed = ["title", "author", "audio", "subtitle", "comment"];
+        let allowed = ["title", "author", "video", "audio", "subtitle", "comment"];
         if allowed.contains(&field) {
             let _ = query.answer().text("Send the value in chat (60s)").send().await;
             let Some(chat_peer) = query.peer_ref().await.ok().flatten() else {
@@ -442,6 +487,93 @@ pub async fn handle_feature_callback(
             .await;
         return Ok(true);
     }
+    if data == "pdf_banner_cycle" {
+        let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let cur = profile_str(user_doc.as_ref(), "banner_place", "off");
+        let next = match cur {
+            "start" => "end",
+            "end" => "off",
+            _ => "start",
+        };
+        ctx.db
+            .set_user_field(
+                user_id,
+                "metadata_profiles.banner_place",
+                bson::Bson::String(next.to_string()),
+            )
+            .await?;
+        let updated = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let (text, kb) = pdf_panel(updated.as_ref());
+        let _ = query
+            .answer()
+            .edit(panels::html_message(text).reply_markup(kb))
+            .await;
+        return Ok(true);
+    }
+    if data == "introsub_toggle" {
+        let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let next = !profile_bool(user_doc.as_ref(), "intro_sub", false);
+        ctx.db
+            .set_user_field(
+                user_id,
+                "metadata_profiles.intro_sub",
+                bson::Bson::Boolean(next),
+            )
+            .await?;
+        let updated = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let (text, kb) = introsub_panel(updated.as_ref());
+        let _ = query
+            .answer()
+            .edit(panels::html_message(text).reply_markup(kb))
+            .await;
+        return Ok(true);
+    }
+    if data == "introsub_set_text" {
+        let _ = query.answer().text("Send intro text in chat (60s)").send().await;
+        let Some(chat_peer) = query.peer_ref().await.ok().flatten() else {
+            return Ok(true);
+        };
+        let ctx_c = ctx.clone();
+        tokio::spawn(async move {
+            let _ = ctx_c
+                .primary
+                .send_message(
+                    chat_peer,
+                    panels::html_message(
+                        "<blockquote>✏️ Send the <b>Intro/Outro Subtitle Text</b> within 60s (or <code>clear</code>):</blockquote>"
+                            .to_string(),
+                    ),
+                )
+                .await;
+            if let Some(input) = ctx_c
+                .listener
+                .wait_for_text(user_id, Duration::from_secs(60))
+                .await
+            {
+                let val = input.text.trim();
+                let bson_val = if val.eq_ignore_ascii_case("clear") {
+                    bson::Bson::Null
+                } else {
+                    bson::Bson::String(val.to_string())
+                };
+                let _ = ctx_c
+                    .db
+                    .set_user_field(user_id, "metadata_profiles.intro_text", bson_val)
+                    .await;
+                let _ = ctx_c
+                    .primary
+                    .send_message(
+                        chat_peer,
+                        panels::html_message(
+                            "<blockquote>✓ Intro subtitle text updated! Use /introsub to view.</blockquote>"
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+            }
+        });
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -463,6 +595,7 @@ fn metadata_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
     let enabled = profile_bool(user_doc, "metadata_enabled", false);
     let title = profile_str(user_doc, "title", "Not set");
     let author = profile_str(user_doc, "author", "Not set");
+    let video = profile_str(user_doc, "video", "Not set");
     let audio = profile_str(user_doc, "audio", "Not set");
     let subtitle = profile_str(user_doc, "subtitle", "Not set");
     let comment = profile_str(user_doc, "comment", "Not set");
@@ -473,6 +606,7 @@ fn metadata_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
          • <b>Status:</b> <code>{}</code>\n\
          • <b>Title:</b> <code>{}</code>\n\
          • <b>Author:</b> <code>{}</code>\n\
+         • <b>Video Tag:</b> <code>{}</code>\n\
          • <b>Audio Tag:</b> <code>{}</code>\n\
          • <b>Subtitle Tag:</b> <code>{}</code>\n\
          • <b>Comment:</b> <code>{}</code>\
@@ -480,6 +614,7 @@ fn metadata_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
         if enabled { "🟢 Enabled" } else { "🔴 Disabled" },
         panels::html_escape(title),
         panels::html_escape(author),
+        panels::html_escape(video),
         panels::html_escape(audio),
         panels::html_escape(subtitle),
         panels::html_escape(comment),
@@ -498,14 +633,17 @@ fn metadata_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
             Button::data("✏️ Author", b"meta_set:author".to_vec()),
         ],
         vec![
+            Button::data("🎬 Video", b"meta_set:video".to_vec()),
             Button::data("🔊 Audio", b"meta_set:audio".to_vec()),
-            Button::data("💬 Subtitle", b"meta_set:subtitle".to_vec()),
         ],
         vec![
+            Button::data("💬 Subtitle", b"meta_set:subtitle".to_vec()),
             Button::data("📝 Comment", b"meta_set:comment".to_vec()),
-            Button::data("🗑 Reset", b"meta_reset".to_vec()),
         ],
-        vec![Button::data("✘ Close", b"close_msg".to_vec())],
+        vec![
+            Button::data("🗑 Reset", b"meta_reset".to_vec()),
+            Button::data("✘ Close", b"close_msg".to_vec()),
+        ],
     ]);
     (text, kb)
 }
@@ -534,6 +672,37 @@ fn pdf_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
             },
             b"pdf_toggle_cbz".to_vec(),
         )],
+        vec![Button::data(
+            format!("🖼 Banner: {banner}"),
+            b"pdf_banner_cycle".to_vec(),
+        )],
+        vec![Button::data("✘ Close", b"close_msg".to_vec())],
+    ]);
+    (text, kb)
+}
+
+fn introsub_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
+    let enabled = profile_bool(user_doc, "intro_sub", false);
+    let text_val = profile_str(user_doc, "intro_text", "Not set");
+    let text = format!(
+        "<blockquote><b>🎬 ɪɴᴛʀᴏ / ᴏᴜᴛʀᴏ sᴜʙᴛɪᴛʟᴇ</b></blockquote>\n\
+         <blockquote>\
+         • <b>Status:</b> <code>{}</code>\n\
+         • <b>Intro Text:</b> <code>{}</code>\n\
+         </blockquote>",
+        if enabled { "🟢 Enabled" } else { "🔴 Disabled" },
+        panels::html_escape(text_val),
+    );
+    let kb = ReplyMarkup::from_buttons(&[
+        vec![Button::data(
+            if enabled {
+                "🔴 Disable IntroSub"
+            } else {
+                "🟢 Enable IntroSub"
+            },
+            b"introsub_toggle".to_vec(),
+        )],
+        vec![Button::data("✏️ Set Intro Text", b"introsub_set_text".to_vec())],
         vec![Button::data("✘ Close", b"close_msg".to_vec())],
     ]);
     (text, kb)

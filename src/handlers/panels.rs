@@ -18,23 +18,30 @@ pub fn html_escape(input: &str) -> String {
 
 pub fn start_text(mention: &str) -> String {
     format!(
-        "<blockquote><b>✦ ᴡᴇʟᴄᴏᴍᴇ {mention}</b></blockquote>\n\
-         <blockquote>›› <i>Fast native Rust MTProto AutoRename bot with multi-bot worker pooling, \
-         4GB companion uploads, custom templates, metadata &amp; media pipelines.</i></blockquote>"
+        "<b><blockquote>›› Hᴇʏ {mention} ×</blockquote></b>\n\
+         <blockquote><b>➤ ᴘᴜʀᴘᴏꜱᴇ ᴏꜰ ᴛʜᴇ ʙᴏᴛ</b> : ᴛʜɪꜱ ʙᴏᴛ ᴍᴀᴋᴇꜱ ʀᴇɴᴀᴍɪɴɢ ᴀɴɪᴍᴇ ᴀɴᴅ ꜱᴇʀɪᴇꜱ ꜰɪʟᴇꜱ ᴇᴀꜱʏ ᴀɴᴅ ꜱᴛʀᴇꜱꜱ-ꜰʀᴇᴇ.</blockquote>"
     )
 }
 
 pub fn start_buttons(cfg: &AppConfig) -> ReplyMarkup {
-    let dev_url = if !cfg.bot_channel_username.is_empty() {
+    let channel_url = if !cfg.bot_channel_username.is_empty() {
         format!("https://t.me/{}", cfg.bot_channel_username)
     } else if cfg.owner_id != 0 {
         format!("tg://user?id={}", cfg.owner_id)
     } else {
         "https://t.me".to_string()
     };
+    let support_url = if !cfg.support_channel_username.is_empty() {
+        format!("https://t.me/{}", cfg.support_channel_username)
+    } else {
+        channel_url.clone()
+    };
 
     ReplyMarkup::from_buttons(&[
-        vec![Button::url("ᴅᴇᴠ / ᴜᴘᴅᴀᴛᴇs", dev_url)],
+        vec![
+            Button::url(&cfg.bot_channel_name, channel_url),
+            Button::url(&cfg.support_channel_name, support_url),
+        ],
         vec![
             Button::data("ᴀʙᴏᴜᴛ", b"about".to_vec()),
             Button::data("ᴄʟᴏsᴇ", b"close".to_vec()),
@@ -43,20 +50,41 @@ pub fn start_buttons(cfg: &AppConfig) -> ReplyMarkup {
 }
 
 pub fn about_text(cfg: &AppConfig) -> String {
+    let owner_url = format!("tg://user?id={}", cfg.owner_id);
+    let dev_url = if !cfg.developer_username.is_empty() {
+        format!("https://t.me/{}", cfg.developer_username)
+    } else {
+        owner_url.clone()
+    };
+    let channel_url = if !cfg.bot_channel_username.is_empty() {
+        format!("https://t.me/{}", cfg.bot_channel_username)
+    } else {
+        "https://t.me".to_string()
+    };
+    let support_url = if !cfg.support_channel_username.is_empty() {
+        format!("https://t.me/{}", cfg.support_channel_username)
+    } else {
+        "https://t.me".to_string()
+    };
+
     format!(
-        "<blockquote><b>✦ ᴀʙᴏᴜᴛ ᴀᴜᴛᴏʀᴇɴᴀᴍᴇ-ʀs</b></blockquote>\n\
-         <blockquote>\
-         • <b>Engine:</b> Rust MTProto (grammers 0.12)\n\
-         • <b>RAM Tier:</b> <code>{}</code> ({} MB)\n\
-         • <b>Download Engine:</b> <code>{}</code>\n\
-         • <b>Workers:</b> <code>{}</code> global\n\
-         • <b>Upload Streams:</b> <code>{}</code>\
-         </blockquote>",
+        "<pre>❐ 𝗦𝗬𝗦𝗧𝗘𝗠 𝗢𝗩𝗘𝗥𝗩𝗜𝗘𝗪</pre>\n\
+         <blockquote expandable>◍ <b>ᴠᴇʀꜱɪᴏɴ</b> : V4 ʀᴇɪ (Rust MTProto)\n\
+         ◍ <b>ꜱʏꜱᴛᴇᴍ</b> : ᴘᴇʀꜱɪꜱᴛᴇɴᴛ ᴊᴏʙ ᴇɴɢɪɴᴇ\n\
+         ◍ <b>ᴄᴏʀᴇ</b> : ʀᴇxʏ ᴘᴀʀꜱᴇ ᴄᴏʀᴇ · ᴘᴊᴇ · ᴘᴅꜰ-x\n\
+         ◍ <b>ᴀʀᴄʜ</b> : <code>{}</code> ({} MB) · {} workers\n\
+         ◍ <b>ᴍᴇᴍᴏʀʏ</b> : ᴘᴇʀꜱɪꜱᴛᴇɴᴛ ꜱᴛᴀᴛᴇ ᴛʀᴀᴄᴋɪɴɢ</blockquote>\n\
+         <pre>❐ 𝗨𝗡𝗜𝗧 𝗣𝗥𝗢𝗙𝗜𝗟𝗘</pre>\n\
+         <blockquote expandable>◍ <b>ᴅᴇᴠᴇʟᴏᴘᴇʀ</b> : <a href=\"{dev_url}\">{}</a>\n\
+         ◍ <b>ᴍᴀsᴛᴇʀ</b> : <a href=\"{owner_url}\">Admin</a>\n\
+         ◍ <b>ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ</b> : <a href=\"{channel_url}\">{}</a>\n\
+         ◍ <b>ꜱᴜᴘᴘᴏʀᴛ</b> : <a href=\"{support_url}\">{}</a></blockquote>",
         cfg.profile.tier.as_str(),
         cfg.profile.detected_ram_mb,
-        html_escape(&cfg.download_engine),
         cfg.dl_global_workers,
-        cfg.upload_workers
+        html_escape(&cfg.developer_name),
+        html_escape(&cfg.bot_channel_name),
+        html_escape(&cfg.support_channel_name),
     )
 }
 
