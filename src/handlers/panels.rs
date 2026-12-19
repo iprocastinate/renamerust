@@ -191,6 +191,27 @@ pub fn html_message(text: String) -> InputMessage {
     InputMessage::new().html(text)
 }
 
+/// Sends an HTML message with `photo_url`, falling back to text-only if Telegram rejects the URL.
+pub async fn respond_with_optional_photo(
+    msg: &grammers_client::update::Message,
+    html: String,
+    photo_url: &str,
+    markup: Option<ReplyMarkup>,
+) {
+    let mut with_photo = html_message(html.clone()).photo_url(photo_url);
+    if let Some(ref kb) = markup {
+        with_photo = with_photo.reply_markup(kb.clone());
+    }
+    if msg.respond(with_photo).await.is_ok() {
+        return;
+    }
+    let mut fallback = html_message(html);
+    if let Some(kb) = markup {
+        fallback = fallback.reply_markup(kb);
+    }
+    let _ = msg.respond(fallback).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

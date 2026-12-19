@@ -191,6 +191,7 @@ pub enum CallbackRoute {
     PdfTools,
     Queue,
     CancelJob,
+    RefreshJob,
     RenameMode,
 }
 
@@ -247,6 +248,7 @@ impl CallbackRoute {
             _ if data.starts_with("cancel_") || data.starts_with("ref_cancel_") => {
                 Some(Self::CancelJob)
             }
+            _ if data.starts_with("refresh_") => Some(Self::RefreshJob),
             _ if data.starts_with("rmode:") => Some(Self::RenameMode),
             _ => None,
         }

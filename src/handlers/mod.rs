@@ -13,7 +13,7 @@ use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Receiver;
@@ -33,7 +33,7 @@ use crate::telegram::listener::PromptInput;
 use crate::telegram::router::{CallbackRoute, CommandRoute, parse_command};
 use crate::telegram::uploader::{save_file_parallel, select_upload_session};
 
-/// Active transfer handle supporting instant user cancellation via `/cancel` or inline button.
+/// Active transfer handle supporting instant user cancellation and on-demand progress refresh.
 #[derive(Clone)]
 pub struct ActiveJob {
     pub job_id: String,
@@ -41,6 +41,10 @@ pub struct ActiveJob {
     pub file_name: String,
     pub cancel_flag: Arc<AtomicBool>,
     pub started_at: Instant,
+    pub phase: Arc<std::sync::Mutex<&'static str>>,
+    pub done_bytes: Arc<AtomicU64>,
+    pub total_bytes: Arc<AtomicU64>,
+    pub phase_started_at: Arc<std::sync::Mutex<Instant>>,
 }
 
 /// Shared runtime state injected into all Telegram command, callback, and media handlers.
@@ -274,10 +278,13 @@ async fn handle_command(
     match route {
         CommandRoute::Start => {
             let mention = format!("<a href=\"tg://user?id={user_id}\">User</a>");
-            let im = panels::html_message(panels::start_text(&mention))
-                .photo_url(&ctx.cfg.start_pic)
-                .reply_markup(panels::start_buttons(&ctx.cfg));
-            let _ = msg.respond(im).await;
+            panels::respond_with_optional_photo(
+                &msg,
+                panels::start_text(&mention),
+                &ctx.cfg.start_pic,
+                Some(panels::start_buttons(&ctx.cfg)),
+            )
+            .await;
         }
         CommandRoute::Ping => {
             let t0 = Instant::now();
@@ -383,13 +390,13 @@ async fn handle_command(
             if let Some(u) = user_doc.as_ref() {
                 let is_admin = ctx.access.is_admin(user_id).await;
                 let is_prem = AccessController::is_premium_active(u);
-                let _ = msg
-                    .respond(
-                        panels::html_message(panels::user_info_text(u, is_admin, is_prem))
-                            .photo_url(&ctx.cfg.userinfo_pic)
-                            .reply_markup(panels::close_msg_buttons()),
-                    )
-                    .await;
+                panels::respond_with_optional_photo(
+                    &msg,
+                    panels::user_info_text(u, is_admin, is_prem),
+                    &ctx.cfg.userinfo_pic,
+                    Some(panels::close_msg_buttons()),
+                )
+                .await;
             }
         }
         CommandRoute::TokenBalance => {
@@ -675,6 +682,38 @@ async fn handle_callback_query(ctx: BotContext, query: CallbackQuery) -> Result<
                 let _ = query.answer().send().await;
             }
         }
+        CallbackRoute::RefreshJob => {
+            let job_id = data.strip_prefix("refresh_").unwrap_or("");
+            if let Some(job) = ctx.active_jobs.get(job_id) {
+                if job.user_id != user_id && !ctx.access.is_admin(user_id).await {
+                    let _ = query.answer().alert("Not your task.").send().await;
+                    return Ok(());
+                }
+                let phase = *job.phase.lock().unwrap();
+                let done = job.done_bytes.load(Ordering::Relaxed);
+                let total = job.total_bytes.load(Ordering::Relaxed);
+                let elapsed = job
+                    .phase_started_at
+                    .lock()
+                    .unwrap()
+                    .elapsed()
+                    .as_secs_f64()
+                    .max(0.1);
+                let html = render_progress_html(phase, &job.file_name, done, total, elapsed);
+                let _ = query
+                    .answer()
+                    .edit(
+                        panels::html_message(html).reply_markup(job_buttons(&job.job_id)),
+                    )
+                    .await;
+            } else {
+                let _ = query
+                    .answer()
+                    .text("Task already finished or cancelled")
+                    .send()
+                    .await;
+            }
+        }
         CallbackRoute::CancelJob => {
             let prefix = data
                 .strip_prefix("cancel_")
@@ -810,6 +849,11 @@ async fn handle_media_intake(
         .unwrap_or_else(|_| format!("{user_id}:{unique_id}"));
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let phase_arc = Arc::new(std::sync::Mutex::new("⏳ Queued"));
+    let done_arc = Arc::new(AtomicU64::new(0));
+    let total_arc = Arc::new(AtomicU64::new(file_size));
+    let phase_started_arc = Arc::new(std::sync::Mutex::new(Instant::now()));
+
     ctx.active_jobs.insert(
         job_id.clone(),
         ActiveJob {
@@ -818,6 +862,10 @@ async fn handle_media_intake(
             file_name: target_name.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
             started_at: Instant::now(),
+            phase: Arc::clone(&phase_arc),
+            done_bytes: Arc::clone(&done_arc),
+            total_bytes: Arc::clone(&total_arc),
+            phase_started_at: Arc::clone(&phase_started_arc),
         },
     );
 
@@ -827,10 +875,7 @@ async fn handle_media_intake(
                 "<blockquote><b>⏳ Queued:</b> <code>{}</code></blockquote>",
                 panels::html_escape(&target_name)
             ))
-            .reply_markup(ReplyMarkup::from_buttons(&[vec![Button::data(
-                "✘ Cancel",
-                format!("cancel_{job_id}").into_bytes(),
-            )]])),
+            .reply_markup(job_buttons(&job_id)),
         )
         .await?;
 
@@ -847,67 +892,28 @@ async fn handle_media_intake(
     let tmp_dir = PathBuf::from("downloads").join(format!("rs_{user_id}_{unique_id}"));
     let dest_path = tmp_dir.join(&target_name);
 
-    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(&'static str, u64, u64)>();
-    let prog_msg = status_msg.clone();
-    let prog_name = target_name.clone();
-    let prog_job_id = job_id.clone();
-    let prog_handle = tokio::spawn(async move {
-        let mut last_edit = Instant::now() - Duration::from_secs(10);
-        let mut last_phase = "";
-        let mut last_done = 0_u64;
-        let mut phase_start = Instant::now();
-        while let Some((phase, done, total)) = prog_rx.recv().await {
-            let phase_changed = phase != last_phase;
-            if phase_changed {
-                last_phase = phase;
-                last_done = 0;
-                phase_start = Instant::now();
-            }
-            let first_nonzero = last_done == 0 && done > 0;
-            if !phase_changed && !first_nonzero && done < total && last_edit.elapsed() < Duration::from_secs(2) {
-                continue;
-            }
-            last_done = done;
-            last_edit = Instant::now();
-            let pct = if total > 0 {
-                ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            let filled = ((pct / 10.0).round() as usize).min(10);
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-            let elapsed = phase_start.elapsed().as_secs_f64().max(0.1);
-            let speed = done as f64 / elapsed;
-            let eta_secs = if speed > 1.0 && total > done {
-                ((total - done) as f64 / speed) as u64
-            } else {
-                0
-            };
-            let html = format!(
-                "<blockquote><b>{phase}:</b> <code>{}</code></blockquote>\n\
-                 <blockquote><code>[{bar}] {pct:.1}%</code>\n\
-                 ›› <b>Progress:</b> <code>{} / {}</code>\n\
-                 ›› <b>Speed:</b> <code>{}/s</code>  •  <b>ETA:</b> <code>{}s</code></blockquote>",
-                panels::html_escape(&prog_name),
-                format_bytes(done),
-                format_bytes(total),
-                format_bytes(speed as u64),
-                eta_secs
-            );
-            let _ = prog_msg
-                .edit(
-                    panels::html_message(html).reply_markup(ReplyMarkup::from_buttons(&[vec![
-                        Button::data("✘ Cancel", format!("cancel_{prog_job_id}").into_bytes()),
-                    ]])),
-                )
-                .await;
-        }
-    });
-
-    let dl_tx = prog_tx.clone();
-    let ul_tx = prog_tx.clone();
+    let dl_done = Arc::clone(&done_arc);
+    let dl_total = Arc::clone(&total_arc);
+    let ul_done = Arc::clone(&done_arc);
+    let ul_total = Arc::clone(&total_arc);
     let result = async {
-        let _ = dl_tx.send(("📥 Downloading", 0, file_size));
+        *phase_arc.lock().unwrap() = "📥 Downloading";
+        *phase_started_arc.lock().unwrap() = Instant::now();
+        done_arc.store(0, Ordering::Relaxed);
+        total_arc.store(file_size, Ordering::Relaxed);
+        let _ = status_msg
+            .edit(
+                panels::html_message(render_progress_html(
+                    "📥 Downloading",
+                    &target_name,
+                    0,
+                    file_size,
+                    0.1,
+                ))
+                .reply_markup(job_buttons(&job_id)),
+            )
+            .await;
+
         let downloaded = download_mtproto_parallel(
             ctx.workers.clone(),
             location,
@@ -919,7 +925,8 @@ async fn handle_media_intake(
             ctx.cfg.dl_inflight_per_worker * ctx.workers.len(),
             Some(Arc::clone(&cancel_flag)),
             move |done, total| {
-                let _ = dl_tx.send(("📥 Downloading", done, total));
+                dl_done.store(done, Ordering::Relaxed);
+                dl_total.store(total, Ordering::Relaxed);
             },
         )
         .await?;
@@ -1066,7 +1073,23 @@ async fn handle_media_intake(
 
         let uploader_client =
             select_upload_session(final_size, ctx.primary.as_ref(), ctx.companion.as_deref())?;
-        let _ = ul_tx.send(("📤 Uploading", 0, final_size));
+        *phase_arc.lock().unwrap() = "📤 Uploading";
+        *phase_started_arc.lock().unwrap() = Instant::now();
+        done_arc.store(0, Ordering::Relaxed);
+        total_arc.store(final_size, Ordering::Relaxed);
+        let _ = status_msg
+            .edit(
+                panels::html_message(render_progress_html(
+                    "📤 Uploading",
+                    &target_name,
+                    0,
+                    final_size,
+                    0.1,
+                ))
+                .reply_markup(job_buttons(&job_id)),
+            )
+            .await;
+
         let uploaded = save_file_parallel(
             uploader_client,
             &final_path,
@@ -1076,7 +1099,8 @@ async fn handle_media_intake(
             Some(&unique_id),
             Some(Arc::clone(&cancel_flag)),
             move |done, total| {
-                let _ = ul_tx.send(("📤 Uploading", done, total));
+                ul_done.store(done, Ordering::Relaxed);
+                ul_total.store(total, Ordering::Relaxed);
             },
         )
         .await?;
@@ -1159,9 +1183,6 @@ async fn handle_media_intake(
     }
     .await;
 
-    drop(prog_tx);
-    let _ = prog_handle.await;
-
     ctx.active_jobs.remove(&job_id);
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     match result {
@@ -1197,6 +1218,47 @@ fn peer_ref_from_chat_id(chat_id: i64) -> Option<PeerRef> {
         id: id?,
         auth: PeerAuth::default(),
     })
+}
+
+fn job_buttons(job_id: &str) -> ReplyMarkup {
+    ReplyMarkup::from_buttons(&[vec![
+        Button::data("🔄 Refresh", format!("refresh_{job_id}").into_bytes()),
+        Button::data("✘ Cancel", format!("cancel_{job_id}").into_bytes()),
+    ]])
+}
+
+fn render_progress_html(
+    phase: &str,
+    file_name: &str,
+    done: u64,
+    total: u64,
+    elapsed_secs: f64,
+) -> String {
+    let pct = if total > 0 {
+        ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let filled = ((pct / 10.0).round() as usize).min(10);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+    let speed = done as f64 / elapsed_secs.max(0.1);
+    let eta_secs = if speed > 1.0 && total > done {
+        ((total - done) as f64 / speed) as u64
+    } else {
+        0
+    };
+    format!(
+        "<blockquote><b>{phase}:</b> <code>{}</code></blockquote>\n\
+         <blockquote><code>[{bar}] {pct:.1}%</code>\n\
+         ›› <b>Progress:</b> <code>{} / {}</code>\n\
+         ›› <b>Speed:</b> <code>{}/s</code>  •  <b>ETA:</b> <code>{}s</code>\n\
+         <i>Tap 🔄 Refresh to update progress</i></blockquote>",
+        panels::html_escape(file_name),
+        format_bytes(done),
+        format_bytes(total),
+        format_bytes(speed as u64),
+        eta_secs
+    )
 }
 
 fn format_bytes(bytes: u64) -> String {

@@ -38,13 +38,13 @@ pub async fn dispatch_feature_command(
                     lines.join("\n")
                 )
             };
-            let _ = msg
-                .respond(
-                    panels::html_message(body)
-                        .photo_url(&ctx.cfg.leaderboard_pic)
-                        .reply_markup(panels::close_msg_buttons()),
-                )
-                .await;
+            panels::respond_with_optional_photo(
+                msg,
+                body,
+                &ctx.cfg.leaderboard_pic,
+                Some(panels::close_msg_buttons()),
+            )
+            .await;
         }
         CommandRoute::GetThumb => {
             let Ok(Some(replied)) = msg.get_reply().await else {
@@ -241,13 +241,7 @@ pub async fn dispatch_feature_command(
         }
         CommandRoute::PdfPanel => {
             let (text, kb) = pdf_panel(user_doc);
-            let _ = msg
-                .respond(
-                    panels::html_message(text)
-                        .photo_url(&ctx.cfg.pdf_pic)
-                        .reply_markup(kb),
-                )
-                .await;
+            panels::respond_with_optional_photo(msg, text, &ctx.cfg.pdf_pic, Some(kb)).await;
         }
         CommandRoute::SetPdfRemove => {
             if args.is_empty() {
