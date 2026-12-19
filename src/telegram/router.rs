@@ -241,7 +241,9 @@ impl CallbackRoute {
             _ if data.starts_with("del_thumb_btn:") || data.starts_with("del_cap_btn:") => {
                 Some(Self::ThumbCaption)
             }
-            _ if data.starts_with("itro:") => Some(Self::IntroSub),
+            _ if data.starts_with("itro:") || data.starts_with("introsub_") => {
+                Some(Self::IntroSub)
+            }
             _ if data.starts_with("meta_") => Some(Self::Metadata),
             _ if data.starts_with("pdf_") => Some(Self::PdfTools),
             _ if data.starts_with("refresh_queue:") || data.starts_with("copy_code:") => {

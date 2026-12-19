@@ -1132,8 +1132,7 @@ async fn handle_media_intake(
             let srt_body = format!("1\n00:00:00,000 --> 00:00:05,000\n{}\n", intro_txt.trim());
             if tokio::fs::write(&srt_path, srt_body).await.is_ok() {
                 let intro_out = tmp_dir.join(format!("intro_{target_name}"));
-                let sub_codec = if ext == "mp4" || ext == "mov" { "mov_text" } else { "srt" };
-                let ff_intro = vec![
+                let mut ff_intro = vec![
                     "-y".to_string(),
                     "-i".to_string(),
                     final_path.to_string_lossy().to_string(),
@@ -1145,13 +1144,18 @@ async fn handle_media_intake(
                     "1:0".to_string(),
                     "-c".to_string(),
                     "copy".to_string(),
-                    "-c:s".to_string(),
-                    sub_codec.to_string(),
-                    intro_out.to_string_lossy().to_string(),
                 ];
-                if ctx.media_runner.run_ffmpeg(&ff_intro).await.is_ok() {
-                    let _ = tokio::fs::remove_file(&final_path).await;
-                    final_path = intro_out;
+                if ext == "mp4" || ext == "mov" {
+                    ff_intro.push("-c:s".to_string());
+                    ff_intro.push("mov_text".to_string());
+                }
+                ff_intro.push(intro_out.to_string_lossy().to_string());
+                match ctx.media_runner.run_ffmpeg(&ff_intro).await {
+                    Ok(()) => {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                        final_path = intro_out;
+                    }
+                    Err(e) => warn!(error = %e, "FFmpeg introsub muxing failed; uploading without intro sub"),
                 }
             }
         }
