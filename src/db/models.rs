@@ -50,6 +50,8 @@ pub struct UserDoc {
     #[serde(default)]
     pub file_id: Option<String>,
     #[serde(default)]
+    pub thumb_b64: Option<String>,
+    #[serde(default)]
     pub caption: Option<String>,
     #[serde(default)]
     pub format_template: Option<String>,
@@ -98,6 +100,7 @@ impl UserDoc {
             metadata_history: Vec::new(),
             metadata_profiles: HashMap::new(),
             file_id: None,
+            thumb_b64: None,
             caption: None,
             format_template: None,
             rename_mode: default_rename_mode(),

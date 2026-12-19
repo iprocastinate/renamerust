@@ -413,7 +413,7 @@ where
                     cdn_supported: false,
                     location: loc.clone(),
                     offset: offset as i64,
-                    limit: len as i32,
+                    limit: TG_DOWNLOAD_CHUNK_SIZE as i32,
                 };
                 match worker.invoke_in_dc(dc_id, &req).await {
                     Ok(tl::enums::upload::File::File(f)) => break f.bytes,

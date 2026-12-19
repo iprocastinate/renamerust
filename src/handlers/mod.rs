@@ -6,7 +6,7 @@ use anyhow::Result;
 use bson::doc;
 use dashmap::DashMap;
 use grammers_client::Client;
-use grammers_client::media::{Downloadable, Media};
+use grammers_client::media::{Attribute, Downloadable, Media};
 use grammers_client::message::{Button, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Message, Update};
 use grammers_session::types::PeerKind;
@@ -709,6 +709,16 @@ async fn handle_media_intake(
     let Some(media) = msg.media() else {
         return Ok(());
     };
+    if matches!(media, Media::Photo(_)) {
+        features::save_user_thumbnail(&ctx, user_id, &media).await?;
+        let _ = msg
+            .respond(panels::html_message(
+                "<blockquote>✓ <b>Custom thumbnail saved!</b> Use /vthumb to view or /delthumb to remove.</blockquote>"
+                    .to_string(),
+            ))
+            .await;
+        return Ok(());
+    }
     let Some(doc_media) = (match media {
         Media::Document(d) => Some(d),
         _ => None,
@@ -716,7 +726,18 @@ async fn handle_media_intake(
         return Ok(());
     };
 
-    let orig_name = doc_media.name().unwrap_or("file.bin").to_string();
+    let doc_name = doc_media.name().unwrap_or("file.bin").to_string();
+    let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+    let use_caption_source = user_doc
+        .as_ref()
+        .and_then(|u| u.rename_source.as_deref())
+        .is_some_and(|s| s == "caption");
+    let orig_name = if use_caption_source && !msg.text().trim().is_empty() {
+        msg.text().trim().to_string()
+    } else {
+        doc_name.clone()
+    };
+
     let file_size = doc_media.size().unwrap_or(0) as u64;
     if file_size == 0 {
         return Ok(());
@@ -731,13 +752,41 @@ async fn handle_media_intake(
         return Ok(());
     }
 
-    let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
-    let target_name =
-        if let Some(tmpl) = user_doc.as_ref().and_then(|u| u.format_template.as_deref()) {
-            apply_template(tmpl, &parse_filename(&orig_name))
-        } else {
-            sanitize_filename(&orig_name)
-        };
+    let is_manual = user_doc
+        .as_ref()
+        .is_some_and(|u| u.rename_mode.eq_ignore_ascii_case("manual"));
+    let mut target_name = if is_manual {
+        let _ = msg
+            .respond(panels::html_message(format!(
+                "<blockquote>✏️ <b>Manual Mode:</b> Send the new filename for <code>{}</code> within 60s:</blockquote>",
+                panels::html_escape(&orig_name)
+            )))
+            .await;
+        match ctx.listener.wait_for_text(user_id, Duration::from_secs(60)).await {
+            Some(input) if !input.text.trim().is_empty() => {
+                let mut candidate = sanitize_filename(input.text.trim());
+                if PathBuf::from(&candidate).extension().is_none()
+                    && let Some(ext) = PathBuf::from(&doc_name).extension().and_then(|e| e.to_str())
+                {
+                    candidate.push('.');
+                    candidate.push_str(ext);
+                }
+                candidate
+            }
+            _ => {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote>⌛ Manual rename timed out.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(());
+            }
+        }
+    } else if let Some(tmpl) = user_doc.as_ref().and_then(|u| u.format_template.as_deref()) {
+        apply_template(tmpl, &parse_filename(&orig_name))
+    } else {
+        sanitize_filename(&orig_name)
+    };
 
     let Some(location) = doc_media.to_raw_input_location() else {
         return Ok(());
@@ -785,7 +834,62 @@ async fn handle_media_intake(
     let tmp_dir = PathBuf::from("downloads").join(format!("rs_{user_id}_{unique_id}"));
     let dest_path = tmp_dir.join(&target_name);
 
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(&'static str, u64, u64)>();
+    let prog_msg = status_msg.clone();
+    let prog_name = target_name.clone();
+    let prog_job_id = job_id.clone();
+    let prog_handle = tokio::spawn(async move {
+        let mut last_edit = Instant::now() - Duration::from_secs(10);
+        let mut last_phase = "";
+        let mut phase_start = Instant::now();
+        while let Some((phase, done, total)) = prog_rx.recv().await {
+            if phase != last_phase {
+                last_phase = phase;
+                phase_start = Instant::now();
+            }
+            if last_edit.elapsed() < Duration::from_secs(3) && done < total {
+                continue;
+            }
+            last_edit = Instant::now();
+            let pct = if total > 0 {
+                ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let filled = ((pct / 10.0).round() as usize).min(10);
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+            let elapsed = phase_start.elapsed().as_secs_f64().max(0.1);
+            let speed = done as f64 / elapsed;
+            let eta_secs = if speed > 1.0 && total > done {
+                ((total - done) as f64 / speed) as u64
+            } else {
+                0
+            };
+            let html = format!(
+                "<blockquote><b>{phase}:</b> <code>{}</code></blockquote>\n\
+                 <blockquote><code>[{bar}] {pct:.1}%</code>\n\
+                 ›› <b>Progress:</b> <code>{} / {}</code>\n\
+                 ›› <b>Speed:</b> <code>{}/s</code>  •  <b>ETA:</b> <code>{}s</code></blockquote>",
+                panels::html_escape(&prog_name),
+                format_bytes(done),
+                format_bytes(total),
+                format_bytes(speed as u64),
+                eta_secs
+            );
+            let _ = prog_msg
+                .edit(
+                    panels::html_message(html).reply_markup(ReplyMarkup::from_buttons(&[vec![
+                        Button::data("✘ Cancel", format!("cancel_{prog_job_id}").into_bytes()),
+                    ]])),
+                )
+                .await;
+        }
+    });
+
+    let dl_tx = prog_tx.clone();
+    let ul_tx = prog_tx.clone();
     let result = async {
+        let _ = dl_tx.send(("📥 Downloading", 0, file_size));
         let downloaded = download_mtproto_parallel(
             ctx.workers.clone(),
             location,
@@ -796,32 +900,209 @@ async fn handle_media_intake(
             unique_id.clone(),
             ctx.cfg.dl_inflight_per_worker * ctx.workers.len(),
             Some(Arc::clone(&cancel_flag)),
-            |_, _| {},
+            move |done, total| {
+                let _ = dl_tx.send(("📥 Downloading", done, total));
+            },
         )
         .await?;
 
+        let mut final_path = downloaded;
+        let ext = final_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // 1. Optional Archive -> CBZ repackaging (/pdftools)
+        let cbz_enabled = user_doc
+            .as_ref()
+            .and_then(|u| u.metadata_profiles.get("pdf_cbz_convert"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        if cbz_enabled && matches!(ext.as_str(), "cbz" | "zip" | "cbr" | "rar" | "7z" | "cb7") {
+            let extract_dir = tmp_dir.join("cbz_extract");
+            if let Ok(mut files) = crate::media::pdf_cbz::extract_archive_safe(&final_path, &extract_dir).await {
+                let images: Vec<PathBuf> = files
+                    .drain(..)
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp"))
+                    })
+                    .collect();
+                if !images.is_empty() {
+                    let stem = PathBuf::from(&target_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("archive")
+                        .to_string();
+                    target_name = format!("{stem}.cbz");
+                    let out_cbz = tmp_dir.join(&target_name);
+                    if let Ok(packed) = crate::media::pdf_cbz::pack_images_to_cbz(images, out_cbz).await {
+                        final_path = packed;
+                    }
+                }
+            }
+        }
+
+        // 2. Optional FFmpeg stream-copy metadata tagging (/metadata)
+        let meta_enabled = user_doc
+            .as_ref()
+            .and_then(|u| u.metadata_profiles.get("metadata_enabled"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let is_av = matches!(
+            ext.as_str(),
+            "mkv" | "mp4" | "mov" | "webm" | "avi" | "m4v" | "mp3" | "m4a" | "flac" | "ogg"
+        );
+        if meta_enabled && is_av {
+            let mut ff_args = vec![
+                "-y".to_string(),
+                "-i".to_string(),
+                final_path.to_string_lossy().to_string(),
+                "-map".to_string(),
+                "0".to_string(),
+                "-c".to_string(),
+                "copy".to_string(),
+            ];
+            let mut has_tag = false;
+            if let Some(profiles) = user_doc.as_ref().map(|u| &u.metadata_profiles) {
+                for (key, flag) in [
+                    ("title", "title"),
+                    ("author", "artist"),
+                    ("comment", "comment"),
+                ] {
+                    if let Some(v) = profiles.get(key).and_then(|b| b.as_str()) {
+                        ff_args.push("-metadata".to_string());
+                        ff_args.push(format!("{flag}={v}"));
+                        has_tag = true;
+                    }
+                }
+                if let Some(v) = profiles.get("audio").and_then(|b| b.as_str()) {
+                    ff_args.push("-metadata:s:a".to_string());
+                    ff_args.push(format!("title={v}"));
+                    has_tag = true;
+                }
+                if let Some(v) = profiles.get("subtitle").and_then(|b| b.as_str()) {
+                    ff_args.push("-metadata:s:s".to_string());
+                    ff_args.push(format!("title={v}"));
+                    has_tag = true;
+                }
+            }
+            if has_tag {
+                let tagged_path = tmp_dir.join(format!("meta_{target_name}"));
+                ff_args.push(tagged_path.to_string_lossy().to_string());
+                match ctx.media_runner.run_ffmpeg(&ff_args).await {
+                    Ok(()) => {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                        final_path = tagged_path;
+                    }
+                    Err(e) => warn!(error = %e, "FFmpeg metadata tagging failed; uploading original"),
+                }
+            }
+        }
+
+        // 3. Probe media if uploading as video (for duration/width/height attributes & caption)
+        let is_video_ext = matches!(ext.as_str(), "mkv" | "mp4" | "mov" | "webm" | "avi" | "m4v");
+        let send_as_video = is_video_ext
+            && user_doc
+                .as_ref()
+                .is_some_and(|u| u.media_type.eq_ignore_ascii_case("video"));
+        let manifest = if send_as_video || is_video_ext {
+            ctx.media_runner.probe(&final_path).await.ok()
+        } else {
+            None
+        };
+
+        let final_size = tokio::fs::metadata(&final_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(file_size);
+
         let uploader_client =
-            select_upload_session(file_size, ctx.primary.as_ref(), ctx.companion.as_deref())?;
+            select_upload_session(final_size, ctx.primary.as_ref(), ctx.companion.as_deref())?;
+        let _ = ul_tx.send(("📤 Uploading", 0, final_size));
         let uploaded = save_file_parallel(
             uploader_client,
-            &downloaded,
+            &final_path,
             &target_name,
             ctx.cfg.upload_workers,
             Some(&ctx.upload_cache),
             Some(&unique_id),
-            |_, _| {},
+            move |done, total| {
+                let _ = ul_tx.send(("📤 Uploading", done, total));
+            },
         )
         .await?;
 
-        let out_msg = panels::html_message(format!(
-            "<blockquote><b>✓ Renamed:</b> <code>{}</code></blockquote>",
-            panels::html_escape(&target_name)
-        ))
-        .document(uploaded);
+        // 4. Custom caption formatting
+        let duration_str = manifest
+            .as_ref()
+            .map(|m| format!("{}s", m.duration_seconds as u64))
+            .unwrap_or_else(|| "0s".to_string());
+        let caption_html = if let Some(cap) = user_doc.as_ref().and_then(|u| u.caption.as_deref()) {
+            cap.replace("{filename}", &panels::html_escape(&target_name))
+                .replace("{filesize}", &format_bytes(final_size))
+                .replace("{duration}", &duration_str)
+        } else {
+            format!(
+                "<blockquote><b>✓ Renamed:</b> <code>{}</code></blockquote>",
+                panels::html_escape(&target_name)
+            )
+        };
+
+        let mut out_msg = panels::html_message(caption_html).document(uploaded);
+        if send_as_video {
+            let m = manifest.unwrap_or_default();
+            out_msg = out_msg.attribute(Attribute::Video {
+                round_message: false,
+                supports_streaming: true,
+                duration: Duration::from_secs_f64(m.duration_seconds.max(0.0)),
+                w: m.width.unwrap_or(1280) as i32,
+                h: m.height.unwrap_or(720) as i32,
+            });
+        }
+
+        // 5. Attach custom thumbnail (or auto-extracted video frame)
+        if let Some(b64) = user_doc.as_ref().and_then(|u| u.thumb_b64.as_deref())
+            && let Ok(Some(thumb)) = features::upload_b64_thumbnail(&ctx, b64).await
+        {
+            out_msg = out_msg.thumbnail(thumb);
+        } else if send_as_video {
+            let auto_thumb = tmp_dir.join("auto_thumb.jpg");
+            let ff_thumb = vec![
+                "-y".to_string(),
+                "-ss".to_string(),
+                "00:00:02".to_string(),
+                "-i".to_string(),
+                final_path.to_string_lossy().to_string(),
+                "-vframes".to_string(),
+                "1".to_string(),
+                "-vf".to_string(),
+                "scale=320:-1".to_string(),
+                auto_thumb.to_string_lossy().to_string(),
+            ];
+            if ctx.media_runner.run_ffmpeg(&ff_thumb).await.is_ok()
+                && let Ok(thumb) = ctx.primary.upload_file(&auto_thumb).await
+            {
+                out_msg = out_msg.thumbnail(thumb);
+            }
+        }
+
         msg.respond(out_msg).await?;
+        let col = ctx.db.collection::<bson::Document>(crate::db::COL_USERS);
+        let _ = col
+            .update_one(
+                doc! { "_id": user_id },
+                doc! { "$inc": { "rename_count": 1_i64 } },
+            )
+            .await;
         Ok::<(), anyhow::Error>(())
     }
     .await;
+
+    drop(prog_tx);
+    let _ = prog_handle.await;
 
     ctx.active_jobs.remove(&job_id);
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
@@ -839,4 +1120,20 @@ async fn handle_media_intake(
         }
     }
     Ok(())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
