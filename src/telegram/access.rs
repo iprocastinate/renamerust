@@ -111,6 +111,9 @@ impl AccessController {
         if self.is_maintenance().await && !is_admin {
             return AccessDecision::DenyMaintenance;
         }
+        if self.is_admin_mode().await && !is_admin {
+            return AccessDecision::DenyAdminOnly;
+        }
 
         if !is_admin {
             if self.is_rate_limited(user_id, max_rate, Duration::from_secs(10)) {

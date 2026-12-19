@@ -293,6 +293,15 @@ pub async fn dispatch_admin_command(
             }
         }
         CommandRoute::WorkerPooling => {
+            let dump_str = if ctx.cfg.dump_channel != 0 {
+                ctx.cfg.dump_channel.to_string()
+            } else {
+                "Not set".to_string()
+            };
+            let kb = ReplyMarkup::from_buttons(&[vec![
+                Button::data("🔄 Refresh", b"pool:refresh".to_vec()),
+                Button::data("✘ Close", b"close_msg".to_vec()),
+            ]]);
             let _ = msg
                 .respond(
                     panels::html_message(format!(
@@ -300,17 +309,20 @@ pub async fn dispatch_admin_command(
                          <blockquote>\
                          • <b>Active MTProto Workers:</b> <code>{}</code>\n\
                          • <b>Inflight / Worker:</b> <code>{}</code>\n\
-                         • <b>4GB Companion:</b> <code>{}</code>\
+                         • <b>Upload Workers:</b> <code>{}</code>\n\
+                         • <b>4GB Companion:</b> <code>{}</code>\n\
+                         • <b>Dump Channel:</b> <code>{dump_str}</code>\
                          </blockquote>",
                         ctx.workers.len(),
                         ctx.cfg.dl_inflight_per_worker,
+                        ctx.cfg.upload_workers,
                         if ctx.companion.is_some() {
                             "Connected"
                         } else {
                             "Not configured"
                         }
                     ))
-                    .reply_markup(panels::close_msg_buttons()),
+                    .reply_markup(kb),
                 )
                 .await;
         }
@@ -320,26 +332,185 @@ pub async fn dispatch_admin_command(
             } else {
                 "Not set"
             };
+            let kb = ReplyMarkup::from_buttons(&[
+                vec![
+                    Button::data("✏️ Set Session", b"ss:set".to_vec()),
+                    Button::data("🗑 Clear Session", b"ss:clear".to_vec()),
+                ],
+                vec![Button::data("✘ Close", b"close_msg".to_vec())],
+            ]);
             let _ = msg
                 .respond(
                     panels::html_message(format!(
                         "<blockquote><b>🔑 sᴛʀɪɴɢ sᴇssɪᴏɴ</b></blockquote>\n\
                          <blockquote>• <b>Status:</b> <code>{status}</code>\n\
-                         • Set <code>USER_SESSION_STRING</code> in Koyeb Secrets or MongoDB <code>global_settings</code>.</blockquote>"
+                         • Stored in <code>global_settings.USER_SESSION_STRING</code> (or env). Restart after updating.</blockquote>"
+                    ))
+                    .reply_markup(kb),
+                )
+                .await;
+        }
+        CommandRoute::AutoDel => {
+            let enabled = ctx.db.get_variable("autodel_enabled", "false").await.unwrap_or_default() == "true";
+            let mins = ctx.db.get_variable("autodel_minutes", "10").await.unwrap_or_else(|_| "10".to_string());
+            let kb = ReplyMarkup::from_buttons(&[
+                vec![
+                    Button::data(
+                        if enabled { "🔴 Disable" } else { "🟢 Enable" },
+                        b"autodel:toggle".to_vec(),
+                    ),
+                    Button::data(format!("⏱ {mins}m"), b"autodel:timer".to_vec()),
+                ],
+                vec![Button::data("✘ Close", b"close_msg".to_vec())],
+            ]);
+            let _ = msg
+                .respond(
+                    panels::html_message(format!(
+                        "<blockquote><b>🧹 ᴀᴜᴛᴏ-ᴅᴇʟᴇᴛᴇ</b></blockquote>\n\
+                         <blockquote>• <b>Status:</b> <code>{}</code>\n• <b>Delay:</b> <code>{mins} min</code></blockquote>",
+                        if enabled { "Enabled" } else { "Disabled" }
+                    ))
+                    .reply_markup(kb),
+                )
+                .await;
+        }
+        CommandRoute::ReqFsub => {
+            let cur = ctx.db.get_variable("req_fsub", "false").await.unwrap_or_default() == "true";
+            let next = !cur;
+            ctx.db
+                .set_variable("req_fsub", if next { "true" } else { "false" })
+                .await?;
+            let _ = msg
+                .respond(panels::html_message(format!(
+                    "<blockquote>✓ <b>Request ForceSub:</b> <code>{}</code></blockquote>",
+                    if next { "Enabled" } else { "Disabled" }
+                )))
+                .await;
+        }
+        CommandRoute::CheckChannels => {
+            let fsub = ctx.db.fsub_channels().await.unwrap_or_default();
+            let _ = msg
+                .respond(
+                    panels::html_message(format!(
+                        "<blockquote><b>📡 ᴄʜᴀɴɴᴇʟ ᴄᴏɴꜰɪɢ</b></blockquote>\n\
+                         <blockquote>\
+                         • <b>Log Channel:</b> <code>{}</code>\n\
+                         • <b>Error Channel:</b> <code>{}</code>\n\
+                         • <b>Dump Channel:</b> <code>{}</code>\n\
+                         • <b>ForceSub Channels:</b> <code>{}</code>\
+                         </blockquote>",
+                        ctx.cfg.log_channel,
+                        ctx.cfg.error_log_channel,
+                        ctx.cfg.dump_channel,
+                        fsub.len()
                     ))
                     .reply_markup(panels::close_msg_buttons()),
                 )
                 .await;
         }
-        CommandRoute::Jobs => {
+        CommandRoute::Shortener | CommandRoute::GenToken => {
+            let token_id = uuid::Uuid::new_v4().simple().to_string();
+            let gw = crate::web::antibypass::AntiBypassGateway::new(&ctx.cfg.anti_bypass_secret);
+            let url = if let Ok(tok) = gw.mint_token(user_id, &token_id, &ctx.cfg.anti_bypass_web_url, 3600, 3) {
+                format!("{}/verify?token={tok}", ctx.cfg.anti_bypass_web_url)
+            } else {
+                ctx.cfg.anti_bypass_web_url.clone()
+            };
             let _ = msg
                 .respond(
                     panels::html_message(format!(
-                        "<blockquote><b>⚙ ᴀᴄᴛɪᴠᴇ ᴊᴏʙs:</b> <code>{}</code></blockquote>",
-                        ctx.active_jobs.len()
+                        "<blockquote><b>🔗 ᴛᴏᴋᴇɴ / sʜᴏʀᴛᴇɴᴇʀ</b></blockquote>\n\
+                         <blockquote>• <b>Anti-Bypass:</b> <code>{}</code>\n• <b>Sample Verify URL:</b> <code>{}</code></blockquote>",
+                        if ctx.cfg.anti_bypass_enabled { "Enabled" } else { "Disabled" },
+                        panels::html_escape(&url)
                     ))
                     .reply_markup(panels::close_msg_buttons()),
                 )
+                .await;
+        }
+        CommandRoute::Broadcast => {
+            let Ok(Some(replied)) = msg.get_reply().await else {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote><b>Usage:</b> Reply to a message with <code>/broadcast</code>.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            };
+            let text_to_send = replied.text().trim().to_string();
+            if text_to_send.is_empty() {
+                let _ = msg
+                    .respond(panels::html_message(
+                        "<blockquote>⚠️ Replied message has no text to broadcast.</blockquote>".to_string(),
+                    ))
+                    .await;
+                return Ok(true);
+            }
+            let status = msg
+                .respond(panels::html_message(
+                    "<blockquote>📣 <b>Broadcast started...</b></blockquote>".to_string(),
+                ))
+                .await?;
+            let ctx_b = ctx.clone();
+            tokio::spawn(async move {
+                let col = ctx_b.db.collection::<bson::Document>(crate::db::COL_USERS);
+                let mut sent = 0_u64;
+                let mut failed = 0_u64;
+                if let Ok(mut cur) = col.find(bson::doc! {}).await {
+                    while cur.advance().await.unwrap_or(false) {
+                        if let Ok(d) = cur.deserialize_current()
+                            && let Some(uid) = d
+                                .get("_id")
+                                .and_then(|b| b.as_i64().or_else(|| b.as_i32().map(i64::from)))
+                        {
+                            let pref = grammers_session::types::PeerRef {
+                                id: grammers_session::types::PeerId::user(uid).unwrap(),
+                                auth: grammers_session::types::PeerAuth::default(),
+                            };
+                            if ctx_b
+                                .primary
+                                .send_message(pref, panels::html_message(text_to_send.clone()))
+                                .await
+                                .is_ok()
+                            {
+                                sent += 1;
+                            } else {
+                                failed += 1;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        }
+                    }
+                }
+                let _ = status
+                    .edit(panels::html_message(format!(
+                        "<blockquote>✓ <b>Broadcast complete</b>\n• Sent: <code>{sent}</code>\n• Failed: <code>{failed}</code></blockquote>"
+                    )))
+                    .await;
+            });
+        }
+        CommandRoute::Jobs => {
+            let mut lines = Vec::new();
+            for entry in ctx.active_jobs.iter().take(15) {
+                let j = entry.value();
+                let phase = *j.phase.lock().unwrap();
+                lines.push(format!(
+                    "• <code>{}</code> ({phase}) — <code>{}</code> ({}s)",
+                    j.user_id,
+                    panels::html_escape(&j.file_name),
+                    j.started_at.elapsed().as_secs()
+                ));
+            }
+            let body = if lines.is_empty() {
+                "<blockquote><b>⚙ ᴀᴄᴛɪᴠᴇ ᴊᴏʙs (0):</b> <i>None</i></blockquote>".to_string()
+            } else {
+                format!(
+                    "<blockquote><b>⚙ ᴀᴄᴛɪᴠᴇ ᴊᴏʙs ({})</b></blockquote>\n<blockquote>{}</blockquote>",
+                    ctx.active_jobs.len(),
+                    lines.join("\n")
+                )
+            };
+            let _ = msg
+                .respond(panels::html_message(body).reply_markup(panels::close_msg_buttons()))
                 .await;
         }
         CommandRoute::Restart => {
@@ -387,6 +558,161 @@ pub async fn handle_admin_callback(
                 .send()
                 .await;
             std::process::exit(0);
+        }
+        "pool:refresh" => {
+            let dump_str = if ctx.cfg.dump_channel != 0 {
+                ctx.cfg.dump_channel.to_string()
+            } else {
+                "Not set".to_string()
+            };
+            let kb = ReplyMarkup::from_buttons(&[vec![
+                Button::data("🔄 Refresh", b"pool:refresh".to_vec()),
+                Button::data("✘ Close", b"close_msg".to_vec()),
+            ]]);
+            let _ = query
+                .answer()
+                .edit(
+                    panels::html_message(format!(
+                        "<blockquote><b>⚡ ᴡᴏʀᴋᴇʀ ᴘᴏᴏʟɪɴɢ</b></blockquote>\n\
+                         <blockquote>\
+                         • <b>Active MTProto Workers:</b> <code>{}</code>\n\
+                         • <b>Inflight / Worker:</b> <code>{}</code>\n\
+                         • <b>Upload Workers:</b> <code>{}</code>\n\
+                         • <b>4GB Companion:</b> <code>{}</code>\n\
+                         • <b>Dump Channel:</b> <code>{dump_str}</code>\
+                         </blockquote>",
+                        ctx.workers.len(),
+                        ctx.cfg.dl_inflight_per_worker,
+                        ctx.cfg.upload_workers,
+                        if ctx.companion.is_some() {
+                            "Connected"
+                        } else {
+                            "Not configured"
+                        }
+                    ))
+                    .reply_markup(kb),
+                )
+                .await;
+            Ok(true)
+        }
+        "autodel:toggle" => {
+            let cur = ctx.db.get_variable("autodel_enabled", "false").await.unwrap_or_default() == "true";
+            let next = !cur;
+            let _ = ctx.db.set_variable("autodel_enabled", if next { "true" } else { "false" }).await;
+            let mins = ctx.db.get_variable("autodel_minutes", "10").await.unwrap_or_else(|_| "10".to_string());
+            let kb = ReplyMarkup::from_buttons(&[
+                vec![
+                    Button::data(if next { "🔴 Disable" } else { "🟢 Enable" }, b"autodel:toggle".to_vec()),
+                    Button::data(format!("⏱ {mins}m"), b"autodel:timer".to_vec()),
+                ],
+                vec![Button::data("✘ Close", b"close_msg".to_vec())],
+            ]);
+            let _ = query
+                .answer()
+                .edit(
+                    panels::html_message(format!(
+                        "<blockquote><b>🧹 ᴀᴜᴛᴏ-ᴅᴇʟᴇᴛᴇ</b></blockquote>\n\
+                         <blockquote>• <b>Status:</b> <code>{}</code>\n• <b>Delay:</b> <code>{mins} min</code></blockquote>",
+                        if next { "Enabled" } else { "Disabled" }
+                    ))
+                    .reply_markup(kb),
+                )
+                .await;
+            Ok(true)
+        }
+        "autodel:timer" => {
+            let cur = ctx.db.get_variable("autodel_minutes", "10").await.unwrap_or_else(|_| "10".to_string());
+            let next = match cur.as_str() {
+                "5" => "10",
+                "10" => "30",
+                "30" => "60",
+                _ => "5",
+            };
+            let _ = ctx.db.set_variable("autodel_minutes", next).await;
+            let enabled = ctx.db.get_variable("autodel_enabled", "false").await.unwrap_or_default() == "true";
+            let kb = ReplyMarkup::from_buttons(&[
+                vec![
+                    Button::data(if enabled { "🔴 Disable" } else { "🟢 Enable" }, b"autodel:toggle".to_vec()),
+                    Button::data(format!("⏱ {next}m"), b"autodel:timer".to_vec()),
+                ],
+                vec![Button::data("✘ Close", b"close_msg".to_vec())],
+            ]);
+            let _ = query
+                .answer()
+                .edit(
+                    panels::html_message(format!(
+                        "<blockquote><b>🧹 ᴀᴜᴛᴏ-ᴅᴇʟᴇᴛᴇ</b></blockquote>\n\
+                         <blockquote>• <b>Status:</b> <code>{}</code>\n• <b>Delay:</b> <code>{next} min</code></blockquote>",
+                        if enabled { "Enabled" } else { "Disabled" }
+                    ))
+                    .reply_markup(kb),
+                )
+                .await;
+            Ok(true)
+        }
+        "ss:clear" => {
+            let _ = ctx.db.set_variable("USER_SESSION_STRING", "").await;
+            let _ = query
+                .answer()
+                .edit(panels::html_message(
+                    "<blockquote>✓ Cleared <code>USER_SESSION_STRING</code> from DB. Restart to apply.</blockquote>".to_string(),
+                ))
+                .await;
+            Ok(true)
+        }
+        "ss:set" => {
+            let _ = query.answer().text("Send Pyrogram session string in chat (60s)").send().await;
+            let Some(chat_peer) = query.peer_ref().await.ok().flatten() else {
+                return Ok(true);
+            };
+            let ctx_c = ctx.clone();
+            tokio::spawn(async move {
+                let _ = ctx_c
+                    .primary
+                    .send_message(
+                        chat_peer,
+                        panels::html_message(
+                            "<blockquote>🔑 Send your Pyrogram <code>USER_SESSION_STRING</code> within 60s:</blockquote>"
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                if let Some(input) = ctx_c
+                    .listener
+                    .wait_for_text(user_id, std::time::Duration::from_secs(60))
+                    .await
+                {
+                    let s = input.text.trim();
+                    match crate::telegram::pyro_session::decode_pyrogram_session_string(s) {
+                        Ok(dec) => {
+                            let _ = ctx_c.db.set_variable("USER_SESSION_STRING", s).await;
+                            let _ = ctx_c
+                                .primary
+                                .send_message(
+                                    chat_peer,
+                                    panels::html_message(format!(
+                                        "<blockquote>✓ Saved valid session for user <code>{}</code> (DC {}). Use /restart to attach 4GB companion.</blockquote>",
+                                        dec.user_id, dec.dc_id
+                                    )),
+                                )
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = ctx_c
+                                .primary
+                                .send_message(
+                                    chat_peer,
+                                    panels::html_message(format!(
+                                        "<blockquote>✗ Invalid session string: <code>{}</code></blockquote>",
+                                        panels::html_escape(&e.to_string())
+                                    )),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            });
+            Ok(true)
         }
         _ => Ok(false),
     }

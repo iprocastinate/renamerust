@@ -118,6 +118,81 @@ pub async fn pack_images_to_cbz(images: Vec<PathBuf>, out_cbz: PathBuf) -> Resul
     .await?
 }
 
+/// Renders `.pdf` pages to sorted JPEG files via `pdftoppm` (`poppler-utils`).
+pub async fn pdf_to_images(pdf_path: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
+    tokio::fs::create_dir_all(out_dir).await?;
+    let prefix = out_dir.join("page");
+    let output = Command::new("pdftoppm")
+        .arg("-jpeg")
+        .arg("-r")
+        .arg("150")
+        .arg(pdf_path)
+        .arg(&prefix)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Failed to execute pdftoppm")?;
+    if !output.status.success() {
+        bail!(
+            "pdftoppm exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    collect_files_sorted(out_dir)
+}
+
+/// Removes 1-based (or negative from end) pages from a `.pdf` using `qpdf`.
+pub async fn pdf_remove_pages(pdf_path: &Path, out_pdf: &Path, remove_spec: &str) -> Result<bool> {
+    let info_out = Command::new("qpdf")
+        .arg("--show-npages")
+        .arg(pdf_path)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Failed to execute qpdf --show-npages")?;
+    if !info_out.status.success() {
+        return Ok(false);
+    }
+    let total_pages: isize = String::from_utf8_lossy(&info_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if total_pages <= 1 {
+        return Ok(false);
+    }
+    let mut remove_set = std::collections::HashSet::new();
+    for tok in remove_spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+        if let Ok(n) = tok.parse::<isize>() {
+            let page = if n < 0 { total_pages + 1 + n } else { n };
+            if page >= 1 && page <= total_pages {
+                remove_set.insert(page);
+            }
+        }
+    }
+    if remove_set.is_empty() || remove_set.len() as isize >= total_pages {
+        return Ok(false);
+    }
+    let keep_pages: Vec<String> = (1..=total_pages)
+        .filter(|p| !remove_set.contains(p))
+        .map(|p| p.to_string())
+        .collect();
+    let pages_arg = keep_pages.join(",");
+
+    let out = Command::new("qpdf")
+        .arg(pdf_path)
+        .arg("--pages")
+        .arg(".")
+        .arg(&pages_arg)
+        .arg("--")
+        .arg(out_pdf)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Failed to execute qpdf page filter")?;
+    Ok(out.status.success() && out_pdf.exists())
+}
+
 /// Normalizes/resizes thumbnail images to JPEG (`max_dim` px) using pure-Rust `image` crate.
 pub fn normalize_thumbnail_jpeg(input: &Path, output: &Path, max_dim: u32) -> Result<()> {
     let img = image::open(input).context("Failed to decode thumbnail image")?;

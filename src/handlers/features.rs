@@ -22,47 +22,8 @@ pub async fn dispatch_feature_command(
 ) -> Result<bool> {
     match route {
         CommandRoute::Leaderboard => {
-            let top = ctx.db.top_renamers(10).await.unwrap_or_default();
-            let body = if top.is_empty() {
-                "<blockquote><i>No rename activity recorded yet.</i></blockquote>".to_string()
-            } else {
-                let users_col = ctx.db.collection::<bson::Document>(crate::db::COL_USERS);
-                let mut lines = Vec::with_capacity(top.len());
-                for (i, (uid, cnt)) in top.iter().enumerate() {
-                    let medal = match i {
-                        0 => "🥇",
-                        1 => "🥈",
-                        2 => "🥉",
-                        _ => "🏅",
-                    };
-                    let mut display_name = format!("User {uid}");
-                    if let Ok(Some(udoc)) = users_col.find_one(bson::doc! { "_id": *uid }).await {
-                        if let Ok(fname) = udoc.get_str("first_name")
-                            && !fname.trim().is_empty()
-                        {
-                            display_name = panels::html_escape(fname.trim());
-                        } else if let Ok(uname) = udoc.get_str("username")
-                            && !uname.trim().is_empty()
-                        {
-                            display_name = format!("@{}", panels::html_escape(uname.trim()));
-                        }
-                    }
-                    lines.push(format!(
-                        "{medal} <a href=\"tg://user?id={uid}\">{display_name}</a> — <b>{cnt}</b> files"
-                    ));
-                }
-                format!(
-                    "<blockquote><b>🏆 ᴛᴏᴘ ʀᴇɴᴀᴍᴇʀs ʟᴇᴀᴅᴇʀʙᴏᴀʀᴅ</b></blockquote>\n<blockquote>{}</blockquote>",
-                    lines.join("\n")
-                )
-            };
-            panels::respond_with_optional_photo(
-                msg,
-                body,
-                &ctx.cfg.leaderboard_pic,
-                Some(panels::close_msg_buttons()),
-            )
-            .await;
+            let (body, kb) = build_leaderboard_view(ctx, user_id, "lifetime").await;
+            panels::respond_with_optional_photo(msg, body, &ctx.cfg.leaderboard_pic, Some(kb)).await;
         }
         CommandRoute::GetThumb => {
             let Ok(Some(replied)) = msg.get_reply().await else {
@@ -140,6 +101,10 @@ pub async fn dispatch_feature_command(
 
             if let Some(b64) = user_doc.and_then(|u| u.thumb_b64.as_deref()) {
                 if let Ok(Some(uploaded)) = upload_b64_thumbnail(ctx, b64).await {
+                    let kb = ReplyMarkup::from_buttons(&[vec![
+                        Button::data("🗑 Delete Thumb", format!("del_thumb_btn:{user_id}").into_bytes()),
+                        Button::data("✘ Close", b"close_msg".to_vec()),
+                    ]]);
                     let _ = msg
                         .respond(
                             panels::html_message(
@@ -147,7 +112,8 @@ pub async fn dispatch_feature_command(
                                  <blockquote><i>Send any photo anytime to replace it, or /delthumb to remove.</i></blockquote>"
                                     .to_string(),
                             )
-                            .photo(uploaded),
+                            .photo(uploaded)
+                            .reply_markup(kb),
                         )
                         .await;
                     return Ok(true);
@@ -184,13 +150,17 @@ pub async fn dispatch_feature_command(
                 let cur = user_doc
                     .and_then(|u| u.caption.as_deref())
                     .unwrap_or("Not set");
+                let kb = ReplyMarkup::from_buttons(&[vec![
+                    Button::data("🗑 Delete Caption", format!("del_cap_btn:{user_id}").into_bytes()),
+                    Button::data("✘ Close", b"close_msg".to_vec()),
+                ]]);
                 let _ = msg
                     .respond(
                         panels::html_message(format!(
                             "<blockquote><b>📝 ᴄᴀᴘᴛɪᴏɴ:</b> <code>{}</code></blockquote>",
                             panels::html_escape(cur)
                         ))
-                        .reply_markup(panels::close_msg_buttons()),
+                        .reply_markup(kb),
                     )
                     .await;
             } else {
@@ -419,6 +389,59 @@ pub async fn handle_feature_callback(
     user_id: i64,
     data: &str,
 ) -> Result<bool> {
+    if let Some(target_uid) = data.strip_prefix("del_thumb_btn:") {
+        let owner = target_uid.parse::<i64>().unwrap_or(user_id);
+        if owner != user_id && !ctx.access.is_admin(user_id).await {
+            let _ = query.answer().alert("Not your thumbnail.").send().await;
+            return Ok(true);
+        }
+        ctx.db
+            .set_user_field(owner, "file_id", bson::Bson::Null)
+            .await?;
+        ctx.db
+            .set_user_field(owner, "thumb_b64", bson::Bson::Null)
+            .await?;
+        let _ = query
+            .answer()
+            .edit(panels::html_message(
+                "<blockquote>✓ Thumbnail cleared.</blockquote>".to_string(),
+            ))
+            .await;
+        return Ok(true);
+    }
+    if let Some(target_uid) = data.strip_prefix("del_cap_btn:") {
+        let owner = target_uid.parse::<i64>().unwrap_or(user_id);
+        if owner != user_id && !ctx.access.is_admin(user_id).await {
+            let _ = query.answer().alert("Not your caption.").send().await;
+            return Ok(true);
+        }
+        ctx.db
+            .set_user_field(owner, "caption", bson::Bson::Null)
+            .await?;
+        let _ = query
+            .answer()
+            .edit(panels::html_message(
+                "<blockquote>✓ Custom caption cleared.</blockquote>".to_string(),
+            ))
+            .await;
+        return Ok(true);
+    }
+    if let Some(rest) = data.strip_prefix("lb_") {
+        if rest.starts_with("close") {
+            let _ = query.answer().send().await;
+            if let Ok(m) = query.load_message().await {
+                let _ = m.delete().await;
+            }
+            return Ok(true);
+        }
+        let period = rest.split(':').next().unwrap_or("lifetime");
+        let (body, kb) = build_leaderboard_view(ctx, user_id, period).await;
+        let _ = query
+            .answer()
+            .edit(panels::html_message(body).reply_markup(kb))
+            .await;
+        return Ok(true);
+    }
     if let Some(src) = data.strip_prefix("setsource_") {
         ctx.db
             .set_user_field(
@@ -614,6 +637,53 @@ pub async fn handle_feature_callback(
             .await;
         return Ok(true);
     }
+    if data == "introsub_timer" {
+        let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let cur = profile_i64(user_doc.as_ref(), "intro_timer", 5);
+        let next = match cur {
+            3 => 5,
+            5 => 10,
+            10 => 15,
+            _ => 3,
+        };
+        ctx.db
+            .set_user_field(
+                user_id,
+                "metadata_profiles.intro_timer",
+                bson::Bson::Int64(next),
+            )
+            .await?;
+        let updated = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let (text, kb) = introsub_panel(updated.as_ref());
+        let _ = query
+            .answer()
+            .edit(panels::html_message(text).reply_markup(kb))
+            .await;
+        return Ok(true);
+    }
+    if data == "introsub_pos" {
+        let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let cur = profile_str(user_doc.as_ref(), "intro_position", "intro");
+        let next = match cur {
+            "intro" => "outro",
+            "outro" => "both",
+            _ => "intro",
+        };
+        ctx.db
+            .set_user_field(
+                user_id,
+                "metadata_profiles.intro_position",
+                bson::Bson::String(next.to_string()),
+            )
+            .await?;
+        let updated = ctx.db.ensure_user(user_id, "", "").await.ok();
+        let (text, kb) = introsub_panel(updated.as_ref());
+        let _ = query
+            .answer()
+            .edit(panels::html_message(text).reply_markup(kb))
+            .await;
+        return Ok(true);
+    }
     if data == "introsub_set_text" {
         let _ = query.answer().text("Send intro text in chat (60s)").send().await;
         let Some(chat_peer) = query.peer_ref().await.ok().flatten() else {
@@ -767,17 +837,29 @@ fn pdf_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
     (text, kb)
 }
 
+fn profile_i64(user_doc: Option<&UserDoc>, key: &str, default: i64) -> i64 {
+    user_doc
+        .and_then(|u| u.metadata_profiles.get(key))
+        .and_then(|b| b.as_i64().or_else(|| b.as_i32().map(i64::from)))
+        .unwrap_or(default)
+}
+
 fn introsub_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
     let enabled = profile_bool(user_doc, "intro_sub", false);
     let text_val = profile_str(user_doc, "intro_text", "Not set");
+    let timer = profile_i64(user_doc, "intro_timer", 5).clamp(1, 60);
+    let pos = profile_str(user_doc, "intro_position", "intro");
     let text = format!(
         "<blockquote><b>🎬 ɪɴᴛʀᴏ / ᴏᴜᴛʀᴏ sᴜʙᴛɪᴛʟᴇ</b></blockquote>\n\
          <blockquote>\
          • <b>Status:</b> <code>{}</code>\n\
          • <b>Intro Text:</b> <code>{}</code>\n\
+         • <b>Timer:</b> <code>{timer}s</code>\n\
+         • <b>Position:</b> <code>{}</code>\n\
          </blockquote>",
         if enabled { "🟢 Enabled" } else { "🔴 Disabled" },
         panels::html_escape(text_val),
+        panels::html_escape(pos),
     );
     let kb = ReplyMarkup::from_buttons(&[
         vec![Button::data(
@@ -789,9 +871,253 @@ fn introsub_panel(user_doc: Option<&UserDoc>) -> (String, ReplyMarkup) {
             b"introsub_toggle".to_vec(),
         )],
         vec![Button::data("✏️ Set Intro Text", b"introsub_set_text".to_vec())],
+        vec![
+            Button::data(format!("⏱ Timer: {timer}s"), b"introsub_timer".to_vec()),
+            Button::data(format!("📍 Pos: {pos}"), b"introsub_pos".to_vec()),
+        ],
         vec![Button::data("✘ Close", b"close_msg".to_vec())],
     ]);
     (text, kb)
+}
+
+pub fn format_srt_ts(secs: f64) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let s = (total_ms / 1000) % 60;
+    let m = (total_ms / 60_000) % 60;
+    let h = total_ms / 3_600_000;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+pub fn build_intro_srt(text: &str, timer_secs: u64, position: &str, video_duration: f64) -> String {
+    let clean = text.trim();
+    let dur = (timer_secs.clamp(1, 60)) as f64;
+    let mut out = String::new();
+    let mut idx = 1_usize;
+    if position == "intro" || position == "both" {
+        out.push_str(&format!(
+            "{idx}\n{} --> {}\n{clean}\n\n",
+            format_srt_ts(0.0),
+            format_srt_ts(dur)
+        ));
+        idx += 1;
+    }
+    if (position == "outro" || position == "both") && video_duration > dur {
+        let start = (video_duration - dur).max(0.0);
+        out.push_str(&format!(
+            "{idx}\n{} --> {}\n{clean}\n\n",
+            format_srt_ts(start),
+            format_srt_ts(video_duration)
+        ));
+    } else if position == "outro" && out.is_empty() {
+        out.push_str(&format!(
+            "1\n{} --> {}\n{clean}\n\n",
+            format_srt_ts(0.0),
+            format_srt_ts(dur)
+        ));
+    }
+    out
+}
+
+pub fn leaderboard_period_since(period: &str) -> (Option<bson::DateTime>, &'static str) {
+    use chrono::{Datelike, TimeZone, Utc};
+    let now = Utc::now();
+    match period {
+        "today" => {
+            let start = Utc
+                .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
+                .single()
+                .unwrap_or(now);
+            (
+                Some(bson::DateTime::from_millis(start.timestamp_millis())),
+                "𝗧𝗢𝗗𝗔𝗬",
+            )
+        }
+        "week" => {
+            let days = i64::from(now.weekday().num_days_from_monday());
+            let start = (now - chrono::Duration::days(days))
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .map(|ndt| Utc.from_utc_datetime(&ndt))
+                .unwrap_or(now);
+            (
+                Some(bson::DateTime::from_millis(start.timestamp_millis())),
+                "𝗧𝗛𝗜𝗦 𝗪𝗘𝗘𝗞",
+            )
+        }
+        "month" => {
+            let start = Utc
+                .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+                .single()
+                .unwrap_or(now);
+            (
+                Some(bson::DateTime::from_millis(start.timestamp_millis())),
+                "𝗧𝗛𝗜𝗦 𝗠𝗢𝗡𝗧𝗛",
+            )
+        }
+        "year" => {
+            let start = Utc
+                .with_ymd_and_hms(now.year(), 1, 1, 0, 0, 0)
+                .single()
+                .unwrap_or(now);
+            (
+                Some(bson::DateTime::from_millis(start.timestamp_millis())),
+                "𝗧𝗛𝗜𝗦 𝗬𝗘𝗔𝗥",
+            )
+        }
+        _ => (None, "𝗔𝗟𝗟 𝗧𝗜𝗠𝗘"),
+    }
+}
+
+async fn build_leaderboard_view(
+    ctx: &BotContext,
+    requester_id: i64,
+    period: &str,
+) -> (String, ReplyMarkup) {
+    let (since, title) = leaderboard_period_since(period);
+    let top = ctx
+        .db
+        .top_renamers_since(since, 10)
+        .await
+        .unwrap_or_default();
+
+    let body = if top.is_empty() {
+        format!(
+            "<blockquote><b>🏆 ᴛᴏᴘ ʀᴇɴᴀᴍᴇʀs ({title})</b></blockquote>\n\
+             <blockquote><i>No rename activity recorded for this period yet.</i></blockquote>"
+        )
+    } else {
+        let users_col = ctx.db.collection::<bson::Document>(crate::db::COL_USERS);
+        let mut lines = Vec::with_capacity(top.len());
+        let mut my_rank: Option<(usize, i64)> = None;
+        for (i, (uid, cnt)) in top.iter().enumerate() {
+            if *uid == requester_id {
+                my_rank = Some((i + 1, *cnt));
+            }
+            let medal = match i {
+                0 => "🥇",
+                1 => "🥈",
+                2 => "🥉",
+                _ => "🏅",
+            };
+            let mut display_name = format!("User {uid}");
+            if let Ok(Some(udoc)) = users_col.find_one(bson::doc! { "_id": *uid }).await {
+                if let Ok(fname) = udoc.get_str("first_name")
+                    && !fname.trim().is_empty()
+                {
+                    display_name = panels::html_escape(fname.trim());
+                } else if let Ok(uname) = udoc.get_str("username")
+                    && !uname.trim().is_empty()
+                {
+                    display_name = format!("@{}", panels::html_escape(uname.trim()));
+                }
+            }
+            lines.push(format!(
+                "{medal} <a href=\"tg://user?id={uid}\">{display_name}</a> — <b>{cnt}</b> files"
+            ));
+        }
+        let me_line = match my_rank {
+            Some((r, c)) => format!("\n\n<blockquote>✦ <b>Your Rank:</b> #{r} ({c} files)</blockquote>"),
+            None => String::new(),
+        };
+        format!(
+            "<blockquote><b>🏆 ᴛᴏᴘ ʀᴇɴᴀᴍᴇʀs ({title})</b></blockquote>\n<blockquote>{}</blockquote>{me_line}",
+            lines.join("\n")
+        )
+    };
+
+    let p_btn = |label: &str, key: &str| {
+        let txt = if period == key {
+            format!("• {label} •")
+        } else {
+            label.to_string()
+        };
+        Button::data(txt, format!("lb_{key}").into_bytes())
+    };
+    let kb = ReplyMarkup::from_buttons(&[
+        vec![p_btn("Today", "today"), p_btn("Week", "week"), p_btn("Month", "month")],
+        vec![p_btn("Year", "year"), p_btn("All Time", "lifetime")],
+        vec![Button::data("✘ Close", format!("lb_close:{requester_id}").into_bytes())],
+    ]);
+    (body, kb)
+}
+
+/// Fetches a cover image from AniList GraphQL or TMDB and uploads it as a Telegram thumbnail.
+pub async fn fetch_auto_thumbnail(
+    ctx: &BotContext,
+    engine: &str,
+    title: &str,
+) -> Option<Uploaded> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() || engine.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+
+    let poster_url: Option<String> = match engine.to_ascii_lowercase().as_str() {
+        "anilist" => {
+            let query = serde_json::json!({
+                "query": "query ($search: String) { Media(search: $search, type: ANIME) { coverImage { extraLarge large } } }",
+                "variables": { "search": clean_title }
+            });
+            let resp = http
+                .post("https://graphql.anilist.co")
+                .json(&query)
+                .send()
+                .await
+                .ok()?;
+            let v: serde_json::Value = resp.json().await.ok()?;
+            v.pointer("/data/Media/coverImage/extraLarge")
+                .or_else(|| v.pointer("/data/Media/coverImage/large"))
+                .and_then(|s| s.as_str())
+                .map(ToString::to_string)
+        }
+        "tmdb" if !ctx.cfg.tmdb_api_key.is_empty() => {
+            let resp = http
+                .get("https://api.themoviedb.org/3/search/multi")
+                .query(&[
+                    ("api_key", ctx.cfg.tmdb_api_key.as_str()),
+                    ("query", clean_title),
+                ])
+                .send()
+                .await
+                .ok()?;
+            let v: serde_json::Value = resp.json().await.ok()?;
+            v.pointer("/results/0/poster_path")
+                .and_then(|s| s.as_str())
+                .map(|p| format!("https://image.tmdb.org/t/p/w500{p}"))
+        }
+        _ => None,
+    };
+
+    let url = poster_url?;
+    let bytes = http.get(&url).send().await.ok()?.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let uid = Uuid::new_v4().simple();
+    let raw_p = std::env::temp_dir().join(format!("auto_raw_{uid}.img"));
+    let norm_p = std::env::temp_dir().join(format!("auto_norm_{uid}.jpg"));
+    if tokio::fs::write(&raw_p, &bytes).await.is_err() {
+        return None;
+    }
+    let raw_c = raw_p.clone();
+    let norm_c = norm_p.clone();
+    let ok = tokio::task::spawn_blocking(move || normalize_thumbnail_jpeg(&raw_c, &norm_c, 320))
+        .await
+        .ok()
+        .is_some_and(|r| r.is_ok());
+    let uploaded = if ok {
+        ctx.primary.upload_file(&norm_p).await.ok()
+    } else {
+        None
+    };
+    let _ = tokio::fs::remove_file(&raw_p).await;
+    let _ = tokio::fs::remove_file(&norm_p).await;
+    uploaded
 }
 
 /// Downloads a Telegram `Media::Photo`, normalizes to 320px JPEG, and stores `thumb_b64` in MongoDB.
@@ -838,4 +1164,33 @@ pub async fn upload_b64_thumbnail(ctx: &BotContext, b64: &str) -> Result<Option<
     let uploaded = ctx.primary.upload_file(&tmp_path).await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
     Ok(Some(uploaded?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intro_srt_builds_intro_outro_and_both() {
+        let intro = build_intro_srt("Hello", 5, "intro", 120.0);
+        assert!(intro.contains("00:00:00,000 --> 00:00:05,000"));
+        assert!(!intro.contains("00:01:55,000"));
+
+        let outro = build_intro_srt("Bye", 5, "outro", 120.0);
+        assert!(outro.contains("00:01:55,000 --> 00:02:00,000"));
+        assert!(!outro.contains("00:00:00,000"));
+
+        let both = build_intro_srt("Tag", 10, "both", 120.0);
+        assert!(both.contains("00:00:00,000 --> 00:00:10,000"));
+        assert!(both.contains("00:01:50,000 --> 00:02:00,000"));
+    }
+
+    #[test]
+    fn leaderboard_periods_resolve() {
+        assert!(leaderboard_period_since("today").0.is_some());
+        assert!(leaderboard_period_since("week").0.is_some());
+        assert!(leaderboard_period_since("month").0.is_some());
+        assert!(leaderboard_period_since("year").0.is_some());
+        assert!(leaderboard_period_since("lifetime").0.is_none());
+    }
 }

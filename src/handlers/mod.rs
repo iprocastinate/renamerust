@@ -272,6 +272,35 @@ async fn handle_command(
         .ok();
     let decision = ctx
         .access
+        .evaluate_user(user_id, user_doc.as_ref(), 30, true)
+        .await;
+    if decision != AccessDecision::Allow {
+        let notice = match decision {
+            AccessDecision::DenyMaintenance => {
+                "<b>Bot is currently under maintenance.</b>".to_string()
+            }
+            AccessDecision::DenyAdminOnly => {
+                "<b>Bot is in Admin-Only mode.</b>".to_string()
+            }
+            AccessDecision::DenyBanned { reason } => format!(
+                "<b>You are banned.</b> Reason: <code>{}</code>",
+                panels::html_escape(&reason)
+            ),
+            AccessDecision::DenyRateLimited => {
+                "<b>Rate limit exceeded. Please slow down.</b>".to_string()
+            }
+            AccessDecision::DenyForceSub => {
+                "<b>Please join the required channels first.</b>".to_string()
+            }
+            AccessDecision::Allow => String::new(),
+        };
+        if !notice.is_empty() {
+            let _ = msg.respond(panels::html_message(notice)).await;
+        }
+        return Ok(());
+    }
+    let decision = ctx
+        .access
         .evaluate_user(user_id, user_doc.as_ref(), 20, true)
         .await;
     if decision != AccessDecision::Allow && route != CommandRoute::Ping {
@@ -806,6 +835,35 @@ async fn handle_media_intake(
         .ensure_user(user_id, &sender_username, &sender_name)
         .await
         .ok();
+    let decision = ctx
+        .access
+        .evaluate_user(user_id, user_doc.as_ref(), 30, true)
+        .await;
+    if decision != AccessDecision::Allow {
+        let notice = match decision {
+            AccessDecision::DenyMaintenance => {
+                "<b>Bot is currently under maintenance.</b>".to_string()
+            }
+            AccessDecision::DenyAdminOnly => {
+                "<b>Bot is in Admin-Only mode.</b>".to_string()
+            }
+            AccessDecision::DenyBanned { reason } => format!(
+                "<b>You are banned.</b> Reason: <code>{}</code>",
+                panels::html_escape(&reason)
+            ),
+            AccessDecision::DenyRateLimited => {
+                "<b>Rate limit exceeded. Please slow down.</b>".to_string()
+            }
+            AccessDecision::DenyForceSub => {
+                "<b>Please join the required channels first.</b>".to_string()
+            }
+            AccessDecision::Allow => String::new(),
+        };
+        if !notice.is_empty() {
+            let _ = msg.respond(panels::html_message(notice)).await;
+        }
+        return Ok(());
+    }
     let use_caption_source = user_doc
         .as_ref()
         .and_then(|u| u.rename_source.as_deref())
@@ -818,6 +876,24 @@ async fn handle_media_intake(
 
     let file_size = doc_media.size().unwrap_or(0) as u64;
     if file_size == 0 {
+        return Ok(());
+    }
+    let max_limit = if ctx.companion.is_some() {
+        crate::telegram::uploader::USER_4GB_LIMIT
+    } else {
+        crate::telegram::uploader::BOT_2GB_LIMIT
+    };
+    if file_size > max_limit {
+        let limit_gb = if ctx.companion.is_some() {
+            "4 GB"
+        } else {
+            "2 GB"
+        };
+        let _ = msg
+            .respond(panels::html_message(format!(
+                "<blockquote>✗ <b>File is too large.</b> The maximum supported file size is {limit_gb}.</blockquote>"
+            )))
+            .await;
         return Ok(());
     }
     if contains_nsfw(&orig_name) {
@@ -956,6 +1032,9 @@ async fn handle_media_intake(
         let ctx = ctx_bg;
         let msg = msg_bg;
     let result = async {
+        ctx.db
+            .transition_job(&job_id, crate::db::models::JobStatus::Downloading, None)
+            .await;
         *phase_arc.lock().unwrap() = "📥 Downloading";
         *phase_started_arc.lock().unwrap() = Instant::now();
         done_arc.store(0, Ordering::Relaxed);
@@ -991,19 +1070,73 @@ async fn handle_media_intake(
         .await?;
 
         let mut final_path = downloaded;
+        ctx.db
+            .transition_job(&job_id, crate::db::models::JobStatus::Processing, None)
+            .await;
         let ext = final_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        // 1. Optional Archive -> CBZ repackaging (/pdftools)
+        // 1. Optional PDF / Archive -> CBZ repackaging & page removal (/pdftools)
         let cbz_enabled = user_doc
             .as_ref()
             .and_then(|u| u.metadata_profiles.get("pdf_cbz_convert"))
             .and_then(|b| b.as_bool())
             .unwrap_or(false);
-        if cbz_enabled && matches!(ext.as_str(), "cbz" | "zip" | "cbr" | "rar" | "7z" | "cb7") {
+        let rem_spec_opt = user_doc
+            .as_ref()
+            .and_then(|u| u.metadata_profiles.get("pdf_remove"))
+            .and_then(|b| b.as_str());
+
+        if ext == "pdf" && cbz_enabled {
+            let extract_dir = tmp_dir.join("pdf_pages");
+            if let Ok(mut images) = crate::media::pdf_cbz::pdf_to_images(&final_path, &extract_dir).await {
+                if let Some(rem_spec) = rem_spec_opt {
+                    let total_pages = images.len() as isize;
+                    let mut remove_idx = std::collections::HashSet::new();
+                    for tok in rem_spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+                        if let Ok(n) = tok.parse::<isize>() {
+                            let idx = if n < 0 { total_pages + n } else { n - 1 };
+                            if idx >= 0 && idx < total_pages {
+                                remove_idx.insert(idx as usize);
+                            }
+                        }
+                    }
+                    let mut idx = 0_usize;
+                    images.retain(|_| {
+                        let keep = !remove_idx.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                }
+                if !images.is_empty() {
+                    let stem = PathBuf::from(&target_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("document")
+                        .to_string();
+                    target_name = format!("{stem}.cbz");
+                    let out_cbz = tmp_dir.join(&target_name);
+                    if let Ok(packed) = crate::media::pdf_cbz::pack_images_to_cbz(images, out_cbz).await {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                        final_path = packed;
+                    }
+                }
+            }
+        } else if ext == "pdf"
+            && let Some(rem_spec) = rem_spec_opt
+        {
+            let out_pdf = tmp_dir.join(format!("trimmed_{target_name}"));
+            if crate::media::pdf_cbz::pdf_remove_pages(&final_path, &out_pdf, rem_spec)
+                .await
+                .unwrap_or(false)
+            {
+                let _ = tokio::fs::remove_file(&final_path).await;
+                final_path = out_pdf;
+            }
+        } else if cbz_enabled && matches!(ext.as_str(), "cbz" | "zip" | "cbr" | "rar" | "7z" | "cb7") {
             let extract_dir = tmp_dir.join("cbz_extract");
             if let Ok(mut files) = crate::media::pdf_cbz::extract_archive_safe(&final_path, &extract_dir).await {
                 let mut images: Vec<PathBuf> = files
@@ -1128,8 +1261,28 @@ async fn handle_media_intake(
                 .and_then(|b| b.as_str())
                 .filter(|s| !s.trim().is_empty())
         {
+            let intro_timer = user_doc
+                .as_ref()
+                .and_then(|u| u.metadata_profiles.get("intro_timer"))
+                .and_then(|b| b.as_i64().or_else(|| b.as_i32().map(i64::from)))
+                .unwrap_or(5)
+                .clamp(1, 60) as u64;
+            let intro_pos = user_doc
+                .as_ref()
+                .and_then(|u| u.metadata_profiles.get("intro_position"))
+                .and_then(|b| b.as_str())
+                .unwrap_or("intro");
+            let video_dur = if intro_pos == "outro" || intro_pos == "both" {
+                ctx.media_runner
+                    .probe(&final_path)
+                    .await
+                    .map(|m| m.duration_seconds)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
             let srt_path = tmp_dir.join("intro.srt");
-            let srt_body = format!("1\n00:00:00,000 --> 00:00:05,000\n{}\n", intro_txt.trim());
+            let srt_body = features::build_intro_srt(intro_txt, intro_timer, intro_pos, video_dur);
             if tokio::fs::write(&srt_path, srt_body).await.is_ok() {
                 let intro_out = tmp_dir.join(format!("intro_{target_name}"));
                 let mut ff_intro = vec![
@@ -1165,7 +1318,11 @@ async fn handle_media_intake(
             && user_doc
                 .as_ref()
                 .is_some_and(|u| u.media_type.eq_ignore_ascii_case("video"));
-        let manifest = if send_as_video || is_video_ext {
+        let needs_duration = user_doc
+            .as_ref()
+            .and_then(|u| u.caption.as_deref())
+            .is_some_and(|c| c.contains("{duration}"));
+        let manifest = if send_as_video || (is_video_ext && needs_duration) {
             ctx.media_runner.probe(&final_path).await.ok()
         } else {
             None
@@ -1178,6 +1335,9 @@ async fn handle_media_intake(
 
         let uploader_client =
             select_upload_session(final_size, ctx.primary.as_ref(), ctx.companion.as_deref())?;
+        ctx.db
+            .transition_job(&job_id, crate::db::models::JobStatus::Uploading, None)
+            .await;
         *phase_arc.lock().unwrap() = "📤 Uploading";
         *phase_started_arc.lock().unwrap() = Instant::now();
         done_arc.store(0, Ordering::Relaxed);
@@ -1235,9 +1395,17 @@ async fn handle_media_intake(
             });
         }
 
-        // 5. Attach custom thumbnail (or auto-extracted video frame)
+        // 5. Attach custom thumbnail (or AniList/TMDB auto-thumb, or auto-extracted video frame)
         if let Some(b64) = user_doc.as_ref().and_then(|u| u.thumb_b64.as_deref())
             && let Ok(Some(thumb)) = features::upload_b64_thumbnail(&ctx, b64).await
+        {
+            out_msg = out_msg.thumbnail(thumb);
+        } else if let Some(eng) = user_doc
+            .as_ref()
+            .map(|u| u.thumb_engine.as_str())
+            .filter(|e| !e.eq_ignore_ascii_case("off"))
+            && let Some(thumb) =
+                features::fetch_auto_thumbnail(&ctx, eng, &parse_filename(&orig_name).title).await
         {
             out_msg = out_msg.thumbnail(thumb);
         } else if send_as_video {
@@ -1294,7 +1462,10 @@ async fn handle_media_intake(
         let _ = rlogs
             .update_one(
                 doc! { "user_id": user_id },
-                doc! { "$inc": { "rename_count": 1_i64 } },
+                doc! {
+                    "$inc": { "rename_count": 1_i64 },
+                    "$set": { "last_rename": bson::DateTime::now() }
+                },
             )
             .upsert(true)
             .await;
@@ -1313,13 +1484,25 @@ async fn handle_media_intake(
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     match result {
         Ok(()) => {
+            ctx.db
+                .transition_job(&job_id, crate::db::models::JobStatus::Done, None)
+                .await;
             let _ = status_msg.delete().await;
         }
         Err(err) => {
+            let err_s = err.to_string();
+            let final_st = if err_s.contains("cancelled") || cancel_flag.load(Ordering::Relaxed) {
+                crate::db::models::JobStatus::Cancelled
+            } else {
+                crate::db::models::JobStatus::Failed
+            };
+            ctx.db
+                .transition_job(&job_id, final_st, Some(&err_s))
+                .await;
             let _ = status_msg
                 .edit(panels::html_message(format!(
                     "<blockquote>✗ <b>Failed:</b> <code>{}</code></blockquote>",
-                    panels::html_escape(&err.to_string())
+                    panels::html_escape(&err_s)
                 )))
                 .await;
         }

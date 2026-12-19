@@ -406,6 +406,29 @@ impl Database {
         Ok(job_id)
     }
 
+    pub async fn transition_job(
+        &self,
+        job_id: &str,
+        status: JobStatus,
+        error: Option<&str>,
+    ) {
+        let col = self.collection::<Document>(COL_JOBS);
+        let status_str = bson::to_bson(&status)
+            .ok()
+            .and_then(|b| b.as_str().map(ToString::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        let mut set_doc = doc! {
+            "status": status_str,
+            "updated_at": BsonDateTime::from_chrono(Utc::now()),
+        };
+        if let Some(err) = error {
+            set_doc.insert("error", err);
+        }
+        let _ = col
+            .update_one(doc! { "job_id": job_id }, doc! { "$set": set_doc })
+            .await;
+    }
+
     pub async fn fsub_channels(&self) -> Result<Vec<i64>> {
         let col = self.collection::<Document>(COL_FSUB);
         let mut cursor = col.find(doc! {}).await?;
@@ -583,9 +606,21 @@ impl Database {
     }
 
     pub async fn top_renamers(&self, limit: usize) -> Result<Vec<(i64, i64)>> {
+        self.top_renamers_since(None, limit).await
+    }
+
+    pub async fn top_renamers_since(
+        &self,
+        since: Option<bson::DateTime>,
+        limit: usize,
+    ) -> Result<Vec<(i64, i64)>> {
         let col = self.collection::<Document>(COL_RENAME_LOGS);
+        let filter = match since {
+            Some(dt) => doc! { "rename_count": { "$gt": 0 }, "last_rename": { "$gte": dt } },
+            None => doc! { "rename_count": { "$gt": 0 } },
+        };
         let mut cursor = col
-            .find(doc! { "rename_count": { "$gt": 0 } })
+            .find(filter)
             .sort(doc! { "rename_count": -1 })
             .await?;
         let mut out = Vec::new();

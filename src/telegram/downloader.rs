@@ -363,6 +363,7 @@ where
         bail!("Cannot download zero-byte MTProto file");
     }
 
+    let dl_started = Instant::now();
     let partial = destination.with_extension("part");
     let state_path = destination.with_extension("partial.json");
     let tracker = Arc::new(CoverageTracker::new(state_path, expected_size, source_id));
@@ -504,6 +505,16 @@ where
     let _ = tokio::fs::remove_file(destination).await;
     tokio::fs::rename(&partial, destination).await?;
     tracker.cleanup().await?;
+    let elapsed_s = dl_started.elapsed().as_secs_f64().max(0.001);
+    let mb_s = (expected_size as f64 / (1024.0 * 1024.0)) / elapsed_s;
+    info!(
+        size_mb = format_args!("{:.2}", expected_size as f64 / (1024.0 * 1024.0)),
+        elapsed_s = format_args!("{elapsed_s:.2}"),
+        speed_mb_s = format_args!("{mb_s:.2}"),
+        workers = workers.len(),
+        inflight = effective_inflight,
+        "MTProto download completed"
+    );
     Ok(destination.to_path_buf())
 }
 

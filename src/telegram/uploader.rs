@@ -126,11 +126,13 @@ where
     let is_big = total_size > BIG_FILE_THRESHOLD;
     let file_id = next_random_file_id();
 
+    let started = Instant::now();
     let mut file = File::open(path).await?;
     let sem = Arc::new(Semaphore::new(workers.clamp(1, 16)));
     let mut join_set = tokio::task::JoinSet::new();
     let mut part_idx = 0_i32;
     let mut sent_bytes = 0_u64;
+    let mut total_retries = 0_u32;
     let mut last_emit = Instant::now();
 
     loop {
@@ -182,7 +184,7 @@ where
                 };
 
                 match res {
-                    Ok(true) => return Ok::<usize, anyhow::Error>(buf.len()),
+                    Ok(true) => return Ok::<(usize, u32), anyhow::Error>((buf.len(), retries)),
                     Ok(false) => bail!("Telegram rejected uploaded part {current_part}"),
                     Err(InvocationError::Rpc(rpc)) if rpc.name == "FLOOD_WAIT" => {
                         let wait = rpc.value.unwrap_or(3).min(60);
@@ -200,8 +202,9 @@ where
         });
 
         while let Some(res) = join_set.try_join_next() {
-            let chunk_len = res??;
+            let (chunk_len, r) = res??;
             sent_bytes += chunk_len as u64;
+            total_retries += r;
             if last_emit.elapsed() >= Duration::from_secs(1) || sent_bytes >= total_size {
                 on_progress(sent_bytes, total_size);
                 last_emit = Instant::now();
@@ -221,8 +224,9 @@ where
             next = join_set.join_next() => {
                 match next {
                     Some(res) => {
-                        let chunk_len = res??;
+                        let (chunk_len, r) = res??;
                         sent_bytes += chunk_len as u64;
+                        total_retries += r;
                         if last_emit.elapsed() >= Duration::from_secs(1) || sent_bytes >= total_size {
                             on_progress(sent_bytes, total_size);
                             last_emit = Instant::now();
@@ -234,6 +238,17 @@ where
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
+
+    let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
+    let mb_s = (total_size as f64 / (1024.0 * 1024.0)) / elapsed_s;
+    tracing::info!(
+        size_mb = format_args!("{:.2}", total_size as f64 / (1024.0 * 1024.0)),
+        elapsed_s = format_args!("{elapsed_s:.2}"),
+        speed_mb_s = format_args!("{mb_s:.2}"),
+        workers = workers.clamp(1, 16),
+        retries = total_retries,
+        "MTProto upload completed"
+    );
 
     let raw_input: tl::enums::InputFile = if is_big {
         tl::types::InputFileBig {

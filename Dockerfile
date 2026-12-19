@@ -42,6 +42,8 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     ffmpeg \
     libarchive-tools \
+    poppler-utils \
+    qpdf \
     ca-certificates \
     curl \
     && apt-get clean \
