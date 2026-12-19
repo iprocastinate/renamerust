@@ -256,7 +256,18 @@ async fn handle_command(
     route: CommandRoute,
     args: &str,
 ) -> Result<()> {
-    let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+    let (sender_username, sender_name) = match msg.sender() {
+        Some(grammers_client::peer::Peer::User(u)) => (
+            u.username().unwrap_or("").to_string(),
+            u.first_name().unwrap_or("").to_string(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    let user_doc = ctx
+        .db
+        .ensure_user(user_id, &sender_username, &sender_name)
+        .await
+        .ok();
     let decision = ctx
         .access
         .evaluate_user(user_id, user_doc.as_ref(), 20, true)
@@ -781,7 +792,18 @@ async fn handle_media_intake(
     };
 
     let doc_name = doc_media.name().unwrap_or("file.bin").to_string();
-    let user_doc = ctx.db.ensure_user(user_id, "", "").await.ok();
+    let (sender_username, sender_name) = match msg.sender() {
+        Some(grammers_client::peer::Peer::User(u)) => (
+            u.username().unwrap_or("").to_string(),
+            u.first_name().unwrap_or("").to_string(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    let user_doc = ctx
+        .db
+        .ensure_user(user_id, &sender_username, &sender_name)
+        .await
+        .ok();
     let use_caption_source = user_doc
         .as_ref()
         .and_then(|u| u.rename_source.as_deref())
@@ -1168,10 +1190,7 @@ async fn handle_media_intake(
                 .replace("{filesize}", &format_bytes(final_size))
                 .replace("{duration}", &duration_str)
         } else {
-            format!(
-                "<blockquote><b>✓ Renamed:</b> <code>{}</code></blockquote>",
-                panels::html_escape(&target_name)
-            )
+            String::new()
         };
 
         let mut out_msg = panels::html_message(caption_html).document(uploaded);
@@ -1214,17 +1233,41 @@ async fn handle_media_intake(
 
         let sent_msg = msg.respond(out_msg).await?;
         if ctx.cfg.dump_channel != 0
-            && let Ok(Some(src_ref)) = msg.peer_ref().await
+            && let Some(sent_media) = sent_msg.media()
             && let Some(dump_ref) = resolve_dump_peer(&ctx).await
         {
-            if let Err(e) = ctx
-                .primary
-                .forward_messages(dump_ref, &[sent_msg.id()], src_ref)
-                .await
-            {
-                warn!(error = %e, dump_channel = ctx.cfg.dump_channel, "Failed to forward renamed file to DUMP_CHANNEL");
+            let uname_disp = if !sender_username.is_empty() {
+                format!("@{sender_username}")
+            } else {
+                "None".to_string()
+            };
+            let name_disp = if !sender_name.is_empty() {
+                panels::html_escape(&sender_name)
+            } else {
+                format!("User {user_id}")
+            };
+            let dump_caption = format!(
+                "<blockquote><b>≡ 𝗨𝗦𝗘𝗥 𝗗𝗘𝗧𝗔𝗜𝗟𝗦</b>\n\
+                 ◍ <b>ID :</b> <code>{user_id}</code> | <b>Nᴀᴍᴇ :</b> {name_disp} | <b>Usᴇʀɴᴀᴍᴇ :</b> {}\n\n\
+                 ❐ <b>Oʀɪɢɪɴᴀʟ :</b> <code>{}</code>\n\n\
+                 ❐ <b>Rᴇɴᴀᴍᴇᴅ :</b> <code>{}</code></blockquote>",
+                panels::html_escape(&uname_disp),
+                panels::html_escape(&doc_name),
+                panels::html_escape(&target_name),
+            );
+            let dump_msg = panels::html_message(dump_caption).copy_media(&sent_media);
+            if let Err(e) = ctx.primary.send_message(dump_ref, dump_msg).await {
+                warn!(error = %e, dump_channel = ctx.cfg.dump_channel, "Failed to send renamed file to DUMP_CHANNEL");
             }
         }
+        let rlogs = ctx.db.collection::<bson::Document>(crate::db::COL_RENAME_LOGS);
+        let _ = rlogs
+            .update_one(
+                doc! { "user_id": user_id },
+                doc! { "$inc": { "rename_count": 1_i64 } },
+            )
+            .upsert(true)
+            .await;
         let col = ctx.db.collection::<bson::Document>(crate::db::COL_USERS);
         let _ = col
             .update_one(
