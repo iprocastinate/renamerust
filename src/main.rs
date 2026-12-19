@@ -76,22 +76,44 @@ async fn main() -> Result<()> {
     );
 
     let loop_rx = shutdown_rx.clone();
-    let update_handle = tokio::spawn(async move {
-        if let Err(err) = run_update_loop(ctx, updates_rx, loop_rx).await {
-            tracing::error!(error = %err, "MTProto update loop terminated with error");
-        }
+    let mut update_handle = tokio::spawn(async move {
+        run_update_loop(ctx, updates_rx, loop_rx).await
     });
 
-    // Wait for Ctrl+C / SIGTERM
-    tokio::signal::ctrl_c().await?;
-    info!("Shutdown signal received; shutting down gracefully...");
+    // Wait for Ctrl+C / SIGTERM or unexpected update loop termination
+    let mut fatal_err: Option<anyhow::Error> = None;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res?;
+            info!("Shutdown signal received; shutting down gracefully...");
+        }
+        join_res = &mut update_handle => {
+            match join_res {
+                Ok(Ok(())) => warn!("MTProto update loop exited unexpectedly"),
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "MTProto update loop terminated with error");
+                    fatal_err = Some(err);
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, "MTProto update loop task panicked");
+                    fatal_err = Some(anyhow::anyhow!("MTProto update loop panicked: {join_err}"));
+                }
+            }
+        }
+    }
+
     healthy.store(false, Ordering::Relaxed);
     let _ = shutdown_tx.send(true);
-    let _ = update_handle.await;
+    if !update_handle.is_finished() {
+        let _ = update_handle.await;
+    }
     cluster.shutdown();
     if let Some(handle) = web_handle {
         let _ = handle.await;
     }
     info!("AutoRename-RS shutdown complete");
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
     Ok(())
 }

@@ -143,7 +143,7 @@ impl TelegramCluster {
     }
 
     pub fn update_stream_config() -> UpdatesConfiguration {
-        UpdatesConfiguration { catch_up: true }
+        UpdatesConfiguration { catch_up: false }
     }
 
     pub fn shutdown(self) {

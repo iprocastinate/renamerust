@@ -163,6 +163,11 @@ pub async fn run_update_loop(
                         });
                     }
                     Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("closed") || msg.contains("dropped") {
+                            error!(error = %err, "MTProto updates channel closed; terminating update loop");
+                            return Err(anyhow::anyhow!("MTProto updates channel closed: {err}"));
+                        }
                         error!(error = %err, "Error receiving MTProto update; backing off briefly");
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
