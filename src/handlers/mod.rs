@@ -64,6 +64,7 @@ pub struct BotContext {
     pub start_time: Instant,
     pub active_jobs: Arc<DashMap<String, ActiveJob>>,
     pub transfer_sem: Arc<Semaphore>,
+    pub user_sems: Arc<DashMap<i64, Arc<Semaphore>>>,
     pub dump_peer: Arc<tokio::sync::RwLock<Option<PeerRef>>>,
 }
 
@@ -90,6 +91,7 @@ impl BotContext {
             start_time: Instant::now(),
             active_jobs: Arc::new(DashMap::new()),
             transfer_sem: Arc::new(Semaphore::new(max_transfers)),
+            user_sems: Arc::new(DashMap::new()),
             dump_peer: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
@@ -921,6 +923,18 @@ async fn handle_media_intake(
     let ctx_bg = ctx.clone();
     let msg_bg = msg.clone();
     tokio::spawn(async move {
+        let user_sem = ctx_bg
+            .user_sems
+            .entry(user_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        let _user_permit = match user_sem.acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                ctx_bg.active_jobs.remove(&job_id);
+                return;
+            }
+        };
         let _permit = match Arc::clone(&ctx_bg.transfer_sem).acquire_owned().await {
             Ok(p) => p,
             Err(_) => {
@@ -1202,7 +1216,7 @@ async fn handle_media_intake(
                 .replace("{filesize}", &format_bytes(final_size))
                 .replace("{duration}", &duration_str)
         } else {
-            String::new()
+            panels::html_escape(&target_name)
         };
 
         let mut out_msg = panels::html_message(caption_html).document(uploaded);

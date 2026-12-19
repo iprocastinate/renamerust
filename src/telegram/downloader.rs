@@ -391,7 +391,12 @@ where
         }
     }
 
-    let sem = Arc::new(Semaphore::new(inflight_total.max(1)));
+    let effective_inflight = if workers.len() <= 1 {
+        1
+    } else {
+        inflight_total.max(1)
+    };
+    let sem = Arc::new(Semaphore::new(effective_inflight));
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
     let mut join_set = tokio::task::JoinSet::new();
 
