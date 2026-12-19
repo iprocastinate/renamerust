@@ -835,6 +835,15 @@ async fn handle_media_intake(
         .await?;
 
     let _permit = Arc::clone(&ctx.transfer_sem).acquire_owned().await?;
+    if cancel_flag.load(Ordering::Relaxed) {
+        ctx.active_jobs.remove(&job_id);
+        let _ = status_msg
+            .edit(panels::html_message(
+                "<blockquote>✘ <b>Cancelled</b></blockquote>".to_string(),
+            ))
+            .await;
+        return Ok(());
+    }
     let tmp_dir = PathBuf::from("downloads").join(format!("rs_{user_id}_{unique_id}"));
     let dest_path = tmp_dir.join(&target_name);
 
@@ -1065,6 +1074,7 @@ async fn handle_media_intake(
             ctx.cfg.upload_workers,
             Some(&ctx.upload_cache),
             Some(&unique_id),
+            Some(Arc::clone(&cancel_flag)),
             move |done, total| {
                 let _ = ul_tx.send(("📤 Uploading", done, total));
             },
@@ -1184,7 +1194,7 @@ fn peer_ref_from_chat_id(chat_id: i64) -> Option<PeerRef> {
         PeerId::user(chat_id)
     };
     Some(PeerRef {
-        id,
+        id: id?,
         auth: PeerAuth::default(),
     })
 }

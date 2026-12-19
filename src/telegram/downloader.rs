@@ -1,12 +1,12 @@
 use anyhow::{Result, bail};
+use dashmap::DashMap;
 use grammers_client::{Client, InvocationError};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, info, warn};
@@ -284,37 +284,57 @@ fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     file.write_all_at(buf, offset)
 }
 
-/// Ensures authorization is exported from home DC and imported into `target_dc_id`.
+static DC_AUTH_STATE: OnceLock<DashMap<(usize, i32), Arc<Mutex<bool>>>> = OnceLock::new();
+
+/// Ensures authorization is exported from home DC and imported into `target_dc_id` once per `(worker, dc_id)`.
 pub async fn ensure_dc_authorization(
-    client: &Client,
+    client: &Arc<Client>,
     home_dc_id: i32,
     target_dc_id: i32,
-    copied_dcs: &Mutex<HashSet<i32>>,
 ) -> Result<()> {
     if target_dc_id == home_dc_id {
         return Ok(());
     }
-    let mut guard = copied_dcs.lock().await;
-    if guard.contains(&target_dc_id) {
+    let map = DC_AUTH_STATE.get_or_init(DashMap::new);
+    let key = (Arc::as_ptr(client) as usize, target_dc_id);
+    let lock = map
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(false)))
+        .clone();
+
+    let mut authorized = lock.lock().await;
+    if *authorized {
         return Ok(());
     }
 
-    let exported = client
-        .invoke(&tl::functions::auth::ExportAuthorization {
-            dc_id: target_dc_id,
-        })
-        .await?;
-    let tl::enums::auth::ExportedAuthorization::Authorization(auth) = exported;
-    client
-        .invoke_in_dc(
-            target_dc_id,
-            &tl::functions::auth::ImportAuthorization {
-                id: auth.id,
-                bytes: auth.bytes,
-            },
-        )
-        .await?;
-    guard.insert(target_dc_id);
+    for attempt in 0..2 {
+        let exported = client
+            .invoke(&tl::functions::auth::ExportAuthorization {
+                dc_id: target_dc_id,
+            })
+            .await?;
+        let tl::enums::auth::ExportedAuthorization::Authorization(auth) = exported;
+        match client
+            .invoke_in_dc(
+                target_dc_id,
+                &tl::functions::auth::ImportAuthorization {
+                    id: auth.id,
+                    bytes: auth.bytes,
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                *authorized = true;
+                return Ok(());
+            }
+            Err(InvocationError::Rpc(rpc)) if rpc.name == "AUTH_BYTES_INVALID" && attempt == 0 => {
+                warn!(target_dc_id, "Retrying auth.importAuthorization after AUTH_BYTES_INVALID");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 
@@ -371,10 +391,6 @@ where
         }
     }
 
-    let copied_per_worker: Vec<Arc<Mutex<HashSet<i32>>>> = (0..workers.len())
-        .map(|_| Arc::new(Mutex::new(HashSet::new())))
-        .collect();
-
     let sem = Arc::new(Semaphore::new(inflight_total.max(1)));
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
     let mut join_set = tokio::task::JoinSet::new();
@@ -384,12 +400,12 @@ where
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
         {
+            join_set.abort_all();
             bail!("Download cancelled");
         }
         let permit = Arc::clone(&sem).acquire_owned().await?;
         let worker_idx = idx % workers.len();
         let worker = Arc::clone(&workers[worker_idx]);
-        let copied = Arc::clone(&copied_per_worker[worker_idx]);
         let loc = location.clone();
         let writer_ref = Arc::clone(&writer);
         let tracker_ref = Arc::clone(&tracker);
@@ -398,7 +414,7 @@ where
 
         join_set.spawn(async move {
             let _permit = permit;
-            ensure_dc_authorization(&worker, home_dc_id, dc_id, &copied).await?;
+            ensure_dc_authorization(&worker, home_dc_id, dc_id).await?;
 
             let mut retries = 0_u32;
             let bytes = loop {
@@ -453,8 +469,23 @@ where
         }
     });
 
-    while let Some(res) = join_set.join_next().await {
-        res??;
+    loop {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            join_set.abort_all();
+            bail!("Download cancelled");
+        }
+        tokio::select! {
+            next = join_set.join_next() => {
+                match next {
+                    Some(res) => res??,
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
     }
     let _ = progress_task.await;
 

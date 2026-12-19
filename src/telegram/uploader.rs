@@ -6,6 +6,7 @@ use grammers_tl_types as tl;
 use rand::RngCore;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
@@ -95,6 +96,7 @@ pub fn select_upload_session<'a>(
 }
 
 /// Sliding-window MTProto `SaveFilePart` / `SaveBigFilePart` uploader returning `grammers::media::Uploaded`.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_file_parallel<F>(
     client: &Client,
     path: &Path,
@@ -102,6 +104,7 @@ pub async fn save_file_parallel<F>(
     workers: usize,
     cache: Option<&UploadArtifactCache>,
     cache_key: Option<&str>,
+    cancel_flag: Option<Arc<AtomicBool>>,
     mut on_progress: F,
 ) -> Result<Uploaded>
 where
@@ -131,6 +134,13 @@ where
     let mut last_emit = Instant::now();
 
     loop {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            join_set.abort_all();
+            bail!("Upload cancelled");
+        }
         let mut buf = vec![0_u8; UPLOAD_PART_SIZE];
         let mut read_total = 0_usize;
         while read_total < UPLOAD_PART_SIZE {
@@ -199,12 +209,29 @@ where
         }
     }
 
-    while let Some(res) = join_set.join_next().await {
-        let chunk_len = res??;
-        sent_bytes += chunk_len as u64;
-        if last_emit.elapsed() >= Duration::from_secs(1) || sent_bytes >= total_size {
-            on_progress(sent_bytes, total_size);
-            last_emit = Instant::now();
+    loop {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            join_set.abort_all();
+            bail!("Upload cancelled");
+        }
+        tokio::select! {
+            next = join_set.join_next() => {
+                match next {
+                    Some(res) => {
+                        let chunk_len = res??;
+                        sent_bytes += chunk_len as u64;
+                        if last_emit.elapsed() >= Duration::from_secs(1) || sent_bytes >= total_size {
+                            on_progress(sent_bytes, total_size);
+                            last_emit = Instant::now();
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
 
