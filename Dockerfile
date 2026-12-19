@@ -4,7 +4,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Builder (Compiles native Rust release binary)
 # ---------------------------------------------------------------------------
-FROM rust:1.88-slim-bookworm AS builder
+FROM rust:slim-bookworm AS builder
 
 WORKDIR /build
 
