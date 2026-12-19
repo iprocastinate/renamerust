@@ -11,6 +11,7 @@ use grammers_client::message::{Button, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Message, Update};
 use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
+use grammers_tl_types as tl;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,6 +64,7 @@ pub struct BotContext {
     pub start_time: Instant,
     pub active_jobs: Arc<DashMap<String, ActiveJob>>,
     pub transfer_sem: Arc<Semaphore>,
+    pub dump_peer: Arc<tokio::sync::RwLock<Option<PeerRef>>>,
 }
 
 impl BotContext {
@@ -88,6 +90,7 @@ impl BotContext {
             start_time: Instant::now(),
             active_jobs: Arc::new(DashMap::new()),
             transfer_sem: Arc::new(Semaphore::new(max_transfers)),
+            dump_peer: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
@@ -202,6 +205,14 @@ async fn handle_new_message(ctx: BotContext, msg: Message) -> Result<()> {
     let Some(chat_id) = msg.peer_id().bare_id() else {
         return Ok(());
     };
+    if ctx.cfg.dump_channel != 0 {
+        let bare_dump = (-ctx.cfg.dump_channel).checked_sub(1_000_000_000_000).unwrap_or(ctx.cfg.dump_channel);
+        if chat_id == bare_dump || chat_id == ctx.cfg.dump_channel {
+            if let Ok(Some(pref)) = msg.peer_ref().await {
+                *ctx.dump_peer.write().await = Some(pref);
+            }
+        }
+    }
     let is_private = msg.peer_id().kind() == PeerKind::User;
     let text = msg.text().trim();
 
@@ -1054,8 +1065,50 @@ async fn handle_media_intake(
             }
         }
 
-        // 3. Probe media if uploading as video (for duration/width/height attributes & caption)
+        // 3. Optional IntroSub SRT muxing (/introsub)
+        let intro_enabled = user_doc
+            .as_ref()
+            .and_then(|u| u.metadata_profiles.get("intro_sub"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
         let is_video_ext = matches!(ext.as_str(), "mkv" | "mp4" | "mov" | "webm" | "avi" | "m4v");
+        if intro_enabled
+            && is_video_ext
+            && let Some(intro_txt) = user_doc
+                .as_ref()
+                .and_then(|u| u.metadata_profiles.get("intro_text"))
+                .and_then(|b| b.as_str())
+                .filter(|s| !s.trim().is_empty())
+        {
+            let srt_path = tmp_dir.join("intro.srt");
+            let srt_body = format!("1\n00:00:00,000 --> 00:00:05,000\n{}\n", intro_txt.trim());
+            if tokio::fs::write(&srt_path, srt_body).await.is_ok() {
+                let intro_out = tmp_dir.join(format!("intro_{target_name}"));
+                let sub_codec = if ext == "mp4" || ext == "mov" { "mov_text" } else { "srt" };
+                let ff_intro = vec![
+                    "-y".to_string(),
+                    "-i".to_string(),
+                    final_path.to_string_lossy().to_string(),
+                    "-i".to_string(),
+                    srt_path.to_string_lossy().to_string(),
+                    "-map".to_string(),
+                    "0".to_string(),
+                    "-map".to_string(),
+                    "1:0".to_string(),
+                    "-c".to_string(),
+                    "copy".to_string(),
+                    "-c:s".to_string(),
+                    sub_codec.to_string(),
+                    intro_out.to_string_lossy().to_string(),
+                ];
+                if ctx.media_runner.run_ffmpeg(&ff_intro).await.is_ok() {
+                    let _ = tokio::fs::remove_file(&final_path).await;
+                    final_path = intro_out;
+                }
+            }
+        }
+
+        // 4. Probe media if uploading as video (for duration/width/height attributes & caption)
         let send_as_video = is_video_ext
             && user_doc
                 .as_ref()
@@ -1162,7 +1215,7 @@ async fn handle_media_intake(
         let sent_msg = msg.respond(out_msg).await?;
         if ctx.cfg.dump_channel != 0
             && let Ok(Some(src_ref)) = msg.peer_ref().await
-            && let Some(dump_ref) = peer_ref_from_chat_id(ctx.cfg.dump_channel)
+            && let Some(dump_ref) = resolve_dump_peer(&ctx).await
         {
             if let Err(e) = ctx
                 .primary
@@ -1199,6 +1252,45 @@ async fn handle_media_intake(
         }
     }
     Ok(())
+}
+
+async fn resolve_dump_peer(ctx: &BotContext) -> Option<PeerRef> {
+    if let Some(cached) = *ctx.dump_peer.read().await {
+        return Some(cached);
+    }
+    let chat_id = ctx.cfg.dump_channel;
+    if chat_id == 0 {
+        return None;
+    }
+    if let Some(bare) = (-chat_id).checked_sub(1_000_000_000_000)
+        && chat_id < -1_000_000_000_000
+    {
+        if let Ok(tl::enums::messages::Chats::Chats(chats)) = ctx
+            .primary
+            .invoke(&tl::functions::channels::GetChannels {
+                id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                    channel_id: bare,
+                    access_hash: 0,
+                })],
+            })
+            .await
+        {
+            for chat in chats.chats {
+                if let tl::enums::Chat::Channel(ch) = chat
+                    && let Some(hash) = ch.access_hash
+                {
+                    let input_peer = tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                        channel_id: ch.id,
+                        access_hash: hash,
+                    });
+                    let pref = PeerRef::from(&input_peer);
+                    *ctx.dump_peer.write().await = Some(pref);
+                    return Some(pref);
+                }
+            }
+        }
+    }
+    peer_ref_from_chat_id(chat_id)
 }
 
 fn peer_ref_from_chat_id(chat_id: i64) -> Option<PeerRef> {

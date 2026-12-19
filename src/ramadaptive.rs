@@ -167,7 +167,7 @@ pub fn build_profile(tier_override: Option<&str>) -> ResourceProfile {
             dl_max_sessions_per_dc: 1,
             dl_max_heavy_jobs: 1,
             dl_native_concurrency: 2,
-            upload_workers: 8,
+            upload_workers: 4,
             workers: 8,
             concurrent_transmissions: 2,
             edit_api_concurrency: 4,

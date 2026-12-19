@@ -30,11 +30,19 @@ pub async fn dispatch_feature_command(
                     .iter()
                     .enumerate()
                     .map(|(i, (uid, cnt))| {
-                        format!("{}. <code>{uid}</code> — <b>{cnt}</b> files", i + 1)
+                        let medal = match i {
+                            0 => "🥇",
+                            1 => "🥈",
+                            2 => "🥉",
+                            _ => "🏅",
+                        };
+                        format!(
+                            "{medal} <a href=\"tg://user?id={uid}\">User {uid}</a> — <b>{cnt}</b> files"
+                        )
                     })
                     .collect();
                 format!(
-                    "<blockquote><b>🏆 ᴛᴏᴘ ʀᴇɴᴀᴍᴇʀs</b></blockquote>\n<blockquote>{}</blockquote>",
+                    "<blockquote><b>🏆 ᴛᴏᴘ ʀᴇɴᴀᴍᴇʀs ʟᴇᴀᴅᴇʀʙᴏᴀʀᴅ</b></blockquote>\n<blockquote>{}</blockquote>",
                     lines.join("\n")
                 )
             };
