@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
@@ -192,31 +192,45 @@ where
         let permit = Arc::clone(&sem).acquire_owned().await?;
         let cli = Arc::clone(&clients[(part_idx as usize) % clients.len()]);
         let current_part = part_idx;
+        let part_len = buf.len();
+        let path_owned = path.to_path_buf();
         part_idx += 1;
 
         join_set.spawn(async move {
             let _permit = permit;
             let mut retries = 0_u32;
+            let mut part_buf = Some(buf);
             loop {
+                let bytes = match part_buf.take() {
+                    Some(b) => b,
+                    None => {
+                        let offset = (current_part as u64) * (UPLOAD_PART_SIZE as u64);
+                        let mut f = File::open(&path_owned).await?;
+                        f.seek(std::io::SeekFrom::Start(offset)).await?;
+                        let mut reload = vec![0_u8; part_len];
+                        f.read_exact(&mut reload).await?;
+                        reload
+                    }
+                };
                 let res = if is_big {
                     cli.invoke(&tl::functions::upload::SaveBigFilePart {
                         file_id,
                         file_part: current_part,
                         file_total_parts: total_parts,
-                        bytes: buf.clone(),
+                        bytes,
                     })
                     .await
                 } else {
                     cli.invoke(&tl::functions::upload::SaveFilePart {
                         file_id,
                         file_part: current_part,
-                        bytes: buf.clone(),
+                        bytes,
                     })
                     .await
                 };
 
                 match res {
-                    Ok(true) => return Ok::<(usize, u32), anyhow::Error>((buf.len(), retries)),
+                    Ok(true) => return Ok::<(usize, u32), anyhow::Error>((part_len, retries)),
                     Ok(false) => bail!("Telegram rejected uploaded part {current_part}"),
                     Err(InvocationError::Rpc(rpc)) if rpc.name == "FLOOD_WAIT" => {
                         let wait = rpc.value.unwrap_or(3).min(60);

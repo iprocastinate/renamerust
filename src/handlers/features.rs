@@ -250,9 +250,53 @@ pub async fn dispatch_feature_command(
             let tg_dur = doc.duration().map(|d| format!("{:.1}s", d)).unwrap_or_else(|| "N/A".to_string());
 
             let mut probe_details = String::new();
-            if size > 0 && size <= 25 * 1024 * 1024 {
-                let tmp_path = std::env::temp_dir().join(format!("mi_{}_{}", Uuid::new_v4().simple(), name));
-                if ctx.primary.download_media(&Media::Document(doc.clone()), &tmp_path).await.is_ok() {
+            if size > 0 {
+                let tmp_path =
+                    std::env::temp_dir().join(format!("mi_{}_{}", Uuid::new_v4().simple(), name));
+                let downloaded_ok = if size <= 25 * 1024 * 1024 {
+                    ctx.primary
+                        .download_media(&Media::Document(doc.clone()), &tmp_path)
+                        .await
+                        .is_ok()
+                } else if let Some(loc) = doc.to_raw_input_location() {
+                    // Probe first 2 MiB for large files so /mediainfo works on 2 GB videos
+                    let dc_id = doc.dc_id().unwrap_or(ctx.home_dc_id);
+                    let mut buf = Vec::with_capacity(2 * 1024 * 1024);
+                    let mut ok = crate::telegram::downloader::ensure_dc_authorization(
+                        &ctx.primary,
+                        ctx.home_dc_id,
+                        dc_id,
+                    )
+                    .await
+                    .is_ok();
+                    if ok {
+                        for chunk_idx in 0..4_i64 {
+                            let req = grammers_tl_types::functions::upload::GetFile {
+                                precise: true,
+                                cdn_supported: false,
+                                location: loc.clone(),
+                                offset: chunk_idx * 512 * 1024,
+                                limit: 512 * 1024,
+                            };
+                            match ctx.primary.invoke_in_dc(dc_id, &req).await {
+                                Ok(grammers_tl_types::enums::upload::File::File(f)) => {
+                                    if f.bytes.is_empty() {
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&f.bytes);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ok && !buf.is_empty() && tokio::fs::write(&tmp_path, &buf).await.is_ok()
+                } else {
+                    false
+                };
+                if downloaded_ok {
                     if let Ok(m) = ctx.media_runner.probe(&tmp_path).await {
                         let res = match (m.width, m.height) {
                             (Some(w), Some(h)) => format!("{w}x{h}"),

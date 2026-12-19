@@ -61,8 +61,10 @@ impl TelegramCluster {
         let primary = Arc::new(primary);
 
         // 1b. Parallel TCP upload sockets sharing the same authenticated primary_session auth_key
+        // Bounded by RAM tier to avoid saturating 512MB vCPU with excessive concurrent AES-IGE encryption
+        let extra_sockets = if cfg.profile.detected_ram_mb < 2048 { 1 } else { 3 };
         let mut upload_pool = vec![Arc::clone(&primary)];
-        for _ in 0..3 {
+        for _ in 0..extra_sockets {
             let SenderPool {
                 runner: u_runner,
                 handle: u_handle,

@@ -143,9 +143,9 @@ impl CommandRoute {
             | "view_caption" | "mycaption" | "mycap" => Some(Self::Caption),
             "delcap" | "del_cap" | "delcaption" | "del_caption" | "removecaption" | "rmcap"
             | "clear_caption" | "clear_cap" => Some(Self::DelCaption),
-            "introsub" | "intro" => Some(Self::IntroSub),
-            "metadata" => Some(Self::Metadata),
-            "mediainfo" | "mi" => Some(Self::MediaInfo),
+            "introsub" | "intro_sub" | "intro" => Some(Self::IntroSub),
+            "metadata" | "meta" => Some(Self::Metadata),
+            "mediainfo" | "media_info" | "mi" => Some(Self::MediaInfo),
             "pdf_panel" | "pdftools" | "pdftool" | "modepdf" | "pdfmode" | "pdf_mode" => {
                 Some(Self::PdfPanel)
             }
@@ -321,6 +321,20 @@ mod tests {
         );
         assert_eq!(
             CallbackRoute::resolve("itro:menu"),
+            Some(CallbackRoute::IntroSub)
+        );
+        assert_eq!(CommandRoute::resolve("intro_sub"), Some(CommandRoute::IntroSub));
+        assert_eq!(CommandRoute::resolve("introsub"), Some(CommandRoute::IntroSub));
+        assert_eq!(
+            CallbackRoute::resolve("introsub_toggle"),
+            Some(CallbackRoute::IntroSub)
+        );
+        assert_eq!(
+            CallbackRoute::resolve("introsub_set_text"),
+            Some(CallbackRoute::IntroSub)
+        );
+        assert_eq!(
+            CallbackRoute::resolve("itro:toggle"),
             Some(CallbackRoute::IntroSub)
         );
     }
