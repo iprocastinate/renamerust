@@ -410,8 +410,8 @@ pub async fn dispatch_admin_command(
         }
         CommandRoute::Shortener | CommandRoute::GenToken => {
             let token_id = uuid::Uuid::new_v4().simple().to_string();
-            let gw = crate::web::antibypass::AntiBypassGateway::new(&ctx.cfg.anti_bypass_secret);
-            let url = if let Ok(tok) = gw.mint_token(user_id, &token_id, &ctx.cfg.anti_bypass_web_url, 3600, 3) {
+            let gw = crate::web::antibypass::AntiBypassEngine::new(&ctx.cfg.anti_bypass_secret);
+            let url = if let Ok(tok) = gw.generate_token(user_id, &token_id, &ctx.cfg.anti_bypass_web_url, 3600, 1000) {
                 format!("{}/verify?token={tok}", ctx.cfg.anti_bypass_web_url)
             } else {
                 ctx.cfg.anti_bypass_web_url.clone()
