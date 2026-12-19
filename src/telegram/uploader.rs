@@ -105,11 +105,43 @@ pub async fn save_file_parallel<F>(
     cache: Option<&UploadArtifactCache>,
     cache_key: Option<&str>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<Uploaded>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    let clients = [Arc::new(client.clone())];
+    save_file_parallel_pool(
+        &clients,
+        path,
+        file_name,
+        workers,
+        cache,
+        cache_key,
+        cancel_flag,
+        on_progress,
+    )
+    .await
+}
+
+/// Multi-socket sliding-window MTProto uploader distributing parts across `clients` (sharing auth_key).
+#[allow(clippy::too_many_arguments)]
+pub async fn save_file_parallel_pool<F>(
+    clients: &[Arc<Client>],
+    path: &Path,
+    file_name: &str,
+    workers: usize,
+    cache: Option<&UploadArtifactCache>,
+    cache_key: Option<&str>,
+    cancel_flag: Option<Arc<AtomicBool>>,
     mut on_progress: F,
 ) -> Result<Uploaded>
 where
     F: FnMut(u64, u64) + Send,
 {
+    if clients.is_empty() {
+        bail!("No MTProto upload client available");
+    }
     if let (Some(c), Some(k)) = (cache, cache_key)
         && let Some(hit) = c.get(k)
     {
@@ -158,7 +190,7 @@ where
         buf.truncate(read_total);
 
         let permit = Arc::clone(&sem).acquire_owned().await?;
-        let cli = client.clone();
+        let cli = Arc::clone(&clients[(part_idx as usize) % clients.len()]);
         let current_part = part_idx;
         part_idx += 1;
 

@@ -25,6 +25,7 @@ use crate::telegram::uploader::UploadArtifactCache;
 pub struct TelegramCluster {
     pub primary: Arc<Client>,
     pub primary_updates: Receiver<UpdatesLike>,
+    pub upload_pool: Vec<Arc<Client>>,
     pub workers: Vec<Arc<Client>>,
     pub companion: Option<Arc<Client>>,
     pub listener: Arc<InputListener>,
@@ -58,6 +59,21 @@ impl TelegramCluster {
         let home_dc_id =
             grammers_session::Session::home_dc_id(primary_session.as_ref()).unwrap_or(2);
         let primary = Arc::new(primary);
+
+        // 1b. Parallel TCP upload sockets sharing the same authenticated primary_session auth_key
+        let mut upload_pool = vec![Arc::clone(&primary)];
+        for _ in 0..3 {
+            let SenderPool {
+                runner: u_runner,
+                handle: u_handle,
+                ..
+            } = SenderPool::new(Arc::clone(&primary_session), cfg.api_id);
+            runners.push(tokio::spawn(async move {
+                u_runner.run().await;
+            }));
+            upload_pool.push(Arc::new(Client::new(u_handle)));
+        }
+        info!(upload_sockets = upload_pool.len(), "MTProto parallel upload socket pool ready");
 
         // 2. Multi-bot worker swarm (`WORKER_TOKENS`)
         let mut workers = Vec::new();
@@ -133,6 +149,7 @@ impl TelegramCluster {
         Ok(Self {
             primary,
             primary_updates: updates,
+            upload_pool,
             workers,
             companion,
             listener: Arc::new(InputListener::new()),

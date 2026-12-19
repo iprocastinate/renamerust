@@ -32,7 +32,7 @@ use crate::telegram::access::{AccessController, AccessDecision};
 use crate::telegram::downloader::download_mtproto_parallel;
 use crate::telegram::listener::PromptInput;
 use crate::telegram::router::{CallbackRoute, CommandRoute, parse_command};
-use crate::telegram::uploader::{save_file_parallel, select_upload_session};
+use crate::telegram::uploader::{save_file_parallel_pool, select_upload_session};
 
 /// Active transfer handle supporting instant user cancellation and on-demand progress refresh.
 #[derive(Clone)]
@@ -55,6 +55,7 @@ pub struct BotContext {
     pub db: Database,
     pub access: Arc<AccessController>,
     pub primary: Arc<Client>,
+    pub upload_pool: Vec<Arc<Client>>,
     pub workers: Vec<Arc<Client>>,
     pub companion: Option<Arc<Client>>,
     pub listener: Arc<crate::telegram::listener::InputListener>,
@@ -82,6 +83,7 @@ impl BotContext {
             db,
             access,
             primary: Arc::clone(&cluster.primary),
+            upload_pool: cluster.upload_pool.clone(),
             workers: cluster.workers.clone(),
             companion: cluster.companion.clone(),
             listener: Arc::clone(&cluster.listener),
@@ -1335,6 +1337,15 @@ async fn handle_media_intake(
 
         let uploader_client =
             select_upload_session(final_size, ctx.primary.as_ref(), ctx.companion.as_deref())?;
+        let companion_slice;
+        let upload_clients: &[Arc<Client>] = if let Some(ref comp) = ctx.companion
+            && std::ptr::eq(uploader_client, comp.as_ref())
+        {
+            companion_slice = [Arc::clone(comp)];
+            &companion_slice
+        } else {
+            &ctx.upload_pool
+        };
         ctx.db
             .transition_job(&job_id, crate::db::models::JobStatus::Uploading, None)
             .await;
@@ -1355,8 +1366,8 @@ async fn handle_media_intake(
             )
             .await;
 
-        let uploaded = save_file_parallel(
-            uploader_client,
+        let uploaded = save_file_parallel_pool(
+            upload_clients,
             &final_path,
             &target_name,
             ctx.cfg.upload_workers,
