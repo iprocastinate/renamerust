@@ -358,7 +358,7 @@ impl AppConfig {
             tmdb_api_key: env_trimmed("TMDB_API_KEY"),
             fanart_api_key: env_trimmed("FANART_API_KEY"),
             groq_api_key: env_trimmed("GROQ_API_KEY"),
-            dl_inflight_per_worker: env_usize_clamped("DL_INFLIGHT_PER_WORKER", 3, 1, 16),
+            dl_inflight_per_worker: env_usize_clamped("DL_INFLIGHT_PER_WORKER", 2, 1, 16),
             dl_global_workers: env_usize_clamped("DL_GLOBAL_WORKERS", scaled_workers, 4, 240),
             dl_max_workers: env_usize_clamped("DL_MAX_WORKERS", scaled_workers, 2, 240),
             max_concurrent_uploads: env_usize_clamped(

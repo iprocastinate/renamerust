@@ -456,6 +456,10 @@ where
             let _ = tx.send(tracker_ref.covered_bytes().await);
             Ok::<(), anyhow::Error>(())
         });
+
+        while let Some(res) = join_set.try_join_next() {
+            res??;
+        }
     }
     drop(prog_tx);
 
